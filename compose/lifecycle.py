@@ -10,16 +10,16 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Callable, Mapping
 
 from audit.client import AuditUnavailable, EventClient
 from compose import image as image_mod, pki, secrets as secrets_mod
 from compose.effects import Docker, Resolver, write_atomic
-from compose.spec import Layout, StackSpec, build_stack_spec
+from compose.spec import Layout, StackSpec, build_stack_spec, egress_subnet
 from manifest.load import Manifest, load
-from scope.compile import compile_plan, required_hosts
+from scope.compile import compile_plan, denied_hosts, required_hosts, unscoped_target_space
 from scope.model import Hostname, parse_digest
 from scope.plan import PinTable
 from stream.events import read_events
@@ -123,7 +123,7 @@ def provision(
     profile = image_mod.profile_for(digest, list(host.profile_dirs))
 
     pins = _ensure_pins(layout, m, resolver or Resolver())
-    plan = compile_plan(m, pins)
+    plan = compile_plan(m, pins, reserved=[IPv4Network(egress_subnet(m.engagement_id)[0])])
     values = secrets_mod.ensure(layout.secrets, profile, supplied_secrets)
     values = {**values, "llm_url": m.llm_url, "engagement_id": m.engagement_id}
     secrets_mod.write_env_files(layout.secrets, profile, values)
@@ -149,8 +149,14 @@ def provision(
         (layout.run / sub).chmod(0o755)
     eng = Engagement(m.engagement_id, layout, m.digest, spec.spec_hash)
 
+    wide = unscoped_target_space(plan)
+    notes = (
+        (f"scope.network allows {', '.join(wide)} beyond the scope.app hosts: path_deny and method_deny apply only to the "
+         f"pinned app hosts on their governed ports; the rest is allowed and logged at the network layer, not path or "
+         f"method scoped",) if wide else ()
+    )
     if prior and prior["spec_hash"] == spec.spec_hash and _services_healthy(docker, eng):
-        return ProvisionResult(eng, False, ())
+        return ProvisionResult(eng, False, notes)
 
     docker.up(eng.compose_file, SERVICES_UP)
     docker.create(eng.compose_file, "artex")
@@ -163,7 +169,7 @@ def provision(
         "engagement_id": m.engagement_id, "manifest_digest": m.digest, "image": digest, "spec_hash": spec.spec_hash,
         "pins": {h: sorted(map(str, ips)) for h, ips in sorted(pins.items())},
     }, indent=2))
-    return ProvisionResult(eng, True, ())
+    return ProvisionResult(eng, True, notes)
 
 
 def _read_state(layout: Layout) -> dict | None:
@@ -183,6 +189,11 @@ def _ensure_pins(layout: Layout, m: Manifest, resolver: Resolver) -> PinTable:
             pins[host] = resolver.resolve(host)
         except LookupError as exc:
             raise ProvisionError(str(exc)) from exc
+    for host in denied_hosts(m):
+        try:
+            pins.setdefault(host, resolver.resolve(host))
+        except LookupError:
+            pins.setdefault(host, frozenset())
     write_atomic(path, json.dumps({h: sorted(map(str, ips)) for h, ips in sorted(pins.items())}, indent=2))
     return pins
 

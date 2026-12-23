@@ -64,6 +64,8 @@ class RuleId:
 
 
 DEFAULT_DROP = RuleId("builtin:default_drop")
+NEVER_LIST = RuleId("builtin:never_list")
+UDP_DROP = RuleId("builtin:udp_drop")
 UNPARSEABLE = RuleId("builtin:unparseable")
 NO_SNI = RuleId("builtin:no_sni")
 HOST_SNI_MISMATCH = RuleId("builtin:host_sni_mismatch")

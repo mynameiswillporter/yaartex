@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,42 @@ class RenderedFiles(unittest.TestCase):
         gate_sources = [v["source"] for v in doc["services"]["gate"]["volumes"]]
         self.assertIn("/srv/artex/acme-2026-12/run/proxy", gate_sources)
         self.assertNotIn("/srv/artex/acme-2026-12/run/supervisor", gate_sources)
+
+
+class NftNeverListAndUdp(unittest.TestCase):
+    def setUp(self):
+        self.lines = [l.strip() for l in render_nft(example_plan(), 8081, "10.200.1.1").splitlines()]
+
+    def at(self, fragment: str) -> int:
+        return next(i for i, l in enumerate(self.lines) if fragment in l)
+
+    def test_never_list_and_udp_drop_come_before_every_allow(self):
+        first_allow = self.at("ct state new log group 7 prefix \"S:allow:")
+        proxy_allow = self.at(f"meta skuid {PROXY_UID} ip daddr @allow4 accept")
+        for fragment in ("ip daddr @never4", "meta l4proto udp"):
+            self.assertLess(self.at(fragment), min(first_allow, proxy_allow), fragment)
+        self.assertIn("drop", self.lines[self.at("ip daddr @never4")])
+        self.assertIn("builtin:never_list", self.lines[self.at("ip daddr @never4")])
+        self.assertIn("builtin:udp_drop", self.lines[self.at("meta l4proto udp")])
+
+    def test_the_never_set_holds_the_list_and_the_gateway(self):
+        elements = next(l for l in self.lines if l.startswith("elements") and "169.254.0.0/16" in l)
+        for net in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "10.200.1.1"):
+            self.assertIn(net, elements)
+
+    def test_the_proxy_uid_cannot_open_new_loopback_connections_but_replies_pass(self):
+        drop = self.at(f"meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new")
+        self.assertLess(drop, self.at('oifname "lo" accept'))
+
+    def test_a_plan_without_the_never_list_or_allowing_the_gateway_is_not_rendered(self):
+        from dataclasses import replace as rep
+        from scope.compile import compile_plan
+        bare = compile_plan(concrete_manifest(), PINS, never=())
+        with self.assertRaisesRegex(RenderError, "never-list"):
+            render_nft(bare, 8081, "10.200.1.1")
+        plan = example_plan()
+        with self.assertRaisesRegex(RenderError, "overlaps"):
+            render_nft(plan, 8081, "203.0.113.1")
 
 
 def userns_nft(*scripts: str):
@@ -222,13 +259,39 @@ class Provisioning(ProvisionCase):
         self.assertEqual(self.docker.names().count("up"), 1)
         self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"})
 
+    def test_a_resolver_answer_on_the_never_list_or_the_egress_subnet_stops_provisioning_before_anything_starts(self):
+        from compose.spec import egress_subnet
+        from scope.plan import PlanError
+        gateway = egress_subnet("acme-2026-12")[1]
+        for bad in ("169.254.169.254", "127.0.0.1", gateway):
+            with self.subTest(bad):
+                self.resolver.answers[Hostname("app.acme.test")] = frozenset({IP(bad)})
+                with self.assertRaisesRegex(PlanError, "no scope may reach"):
+                    self.provision()
+                self.assertEqual(self.docker.names().count("up"), 0)
+                shutil.rmtree(self.home)
+
+    def test_provision_warns_when_the_network_allowlist_is_wider_than_the_app_hosts(self):
+        notes = self.provision().notes
+        self.assertEqual(len(notes), 1)
+        self.assertIn("203.0.113.0/24", notes[0])
+        self.assertIn("not path or method scoped", notes[0])
+        narrow = write_manifest(self.dir, "narrow.yaml", scope__network__allow=["app.acme.test"])
+        shutil.rmtree(self.home)
+        self.assertEqual(self.provision(narrow).notes, ())
+
+    def test_a_deny_hostname_is_resolved_and_dropped_at_its_address(self):
+        self.provision()
+        rules = (self.home / "acme-2026-12/config/rules.nft").read_text()
+        self.assertIn('ip daddr 203.0.113.50/32 log group 7 prefix "S:block:/scope/network/deny/0" drop', rules)
+
     def test_pins_are_frozen_at_first_provision(self):
         self.provision()
         self.resolver.answers[Hostname("app.acme.test")] = frozenset({IP("203.0.113.99")})
         self.provision()
         pins = json.loads((self.home / "acme-2026-12/pins.json").read_text())
         self.assertEqual(pins["app.acme.test"], ["203.0.113.10"])
-        self.assertEqual(self.resolver.lookups, 5)
+        self.assertEqual(self.resolver.lookups, 6)
 
     def test_a_crash_before_the_stack_is_up_converges_on_rerun(self):
         self.docker.health = "starting"

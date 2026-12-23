@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address as IP
@@ -22,6 +23,7 @@ from proxy.decisions import DecisionLog  # noqa: E402
 from proxy.gate import PlanError, load_plan, parse_netlog_line  # noqa: E402
 from scope.compile import compile_plan  # noqa: E402
 from scope.model import ClientKind, Hostname  # noqa: E402
+from scope.never import NEVER_NETS  # noqa: E402
 from tests.support import PINS, concrete_manifest, example_plan  # noqa: E402
 
 LOCAL = IP("127.0.0.1")
@@ -88,7 +90,7 @@ class Upstream:
 def plan_for(app_port: int):
     """The example engagement with app.acme.test pinned to loopback at the upstream's port."""
     pins = {**PINS, APP: frozenset({LOCAL}), Hostname("crt.sh"): frozenset({IP("127.0.0.2")})}
-    return compile_plan(concrete_manifest(scope__app__0__host=f"app.acme.test:{app_port}"), pins)
+    return compile_plan(concrete_manifest(scope__app__0__host=f"app.acme.test:{app_port}"), pins, never=())
 
 
 async def raw(port: int, data: bytes, *, tls_ctx=None, server_hostname=None, timeout=5.0) -> bytes:
@@ -465,6 +467,24 @@ class FlowVerdicts(ProxyCase):
         self.assertEqual(out, b"")
         self.assertEqual(self.client.verdicts(), [("block", "builtin:default_drop")])
 
+    async def test_a_flow_to_the_never_list_is_refused_and_logged_even_when_the_plan_would_splice_it(self):
+        self.deps.plan = replace(self.plan, nets=replace(self.plan.nets, never=NEVER_NETS))
+        for ip in ("127.0.0.1", "169.254.169.254", "224.0.0.1", "0.0.0.0"):
+            with self.subTest(ip):
+                self.client.drafts.clear()
+                self.deps.original_dst = lambda sock, ip=ip: (IP(ip), self.up.port)
+                self.assertEqual(await self.send(get("/")), b"")
+                self.assertEqual(self.client.verdicts(), [("block", "builtin:never_list")])
+        self.assertEqual(self.up.hits, [])
+
+    async def test_the_dialer_itself_refuses_the_never_list(self):
+        connect = flow.make_connect(tls.upstream_context(), NEVER_NETS)
+        for ip in ("127.0.0.1", "169.254.169.254"):
+            with self.assertRaises(OSError):
+                await connect(IP(ip), self.up.port, None, False)
+        reader, writer = await flow.make_connect(tls.upstream_context(), ())(IP("127.0.0.1"), self.up.port, None, False)
+        writer.close()
+
     async def test_garbage_on_a_governed_port_is_refused(self):
         out = await self.send(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
         self.assertEqual(out, b"")
@@ -610,6 +630,14 @@ class GateBits(unittest.TestCase):
             self.assertEqual(load_plan(path, plan.manifest_digest), plan)
             with self.assertRaisesRegex(PlanError, "run is sha256:"):
                 load_plan(path, "sha256:" + "00" * 32)
+
+    def test_gate_refuses_a_plan_without_the_never_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            bare = compile_plan(concrete_manifest(), PINS, never=())
+            path.write_text(bare.to_json())
+            with self.assertRaisesRegex(PlanError, "never-list"):
+                load_plan(path, bare.manifest_digest)
 
 
 if __name__ == "__main__":

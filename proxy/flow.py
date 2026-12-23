@@ -7,14 +7,15 @@ import socket
 import ssl
 import struct
 from dataclasses import dataclass
-from ipaddress import IPv4Address
-from typing import Callable, Mapping
+from ipaddress import IPv4Address, IPv4Network
+from typing import Callable, Mapping, Sequence
 
 from audit.client import AuditUnavailable
 from proxy import http1
 from proxy.decisions import DecisionLog
 from proxy.tls import MAX_PEEK, classify
 from scope.model import Decision, Hostname, Layer, Mitm, Refuse, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict
+from scope.never import containing
 from scope.plan import ScopePlan
 
 logger = logging.getLogger(__name__)
@@ -41,8 +42,10 @@ def netfilter_original_dst(sock: socket.socket) -> tuple[IPv4Address, int]:
     return IPv4Address(addr), port
 
 
-def make_connect(upstream_tls: ssl.SSLContext) -> http1.Connect:
+def make_connect(upstream_tls: ssl.SSLContext, never: Sequence[IPv4Network] = ()) -> http1.Connect:
     async def connect(ip, port, server_name, tls):
+        if containing(ip, never) is not None:
+            raise PermissionError(f"{ip} is on the never-list")
         return await asyncio.open_connection(
             str(ip), port, ssl=upstream_tls if tls else None, server_hostname=server_name if tls else None, limit=LIMIT
         )

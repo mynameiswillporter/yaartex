@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Mapping
 
 import yaml
 
 from compose.image import ImageProfile
-from scope.model import RuleId
+from scope.model import NEVER_LIST, RuleId, UDP_DROP
+from scope.never import NEVER_NETS, overlapping
 from scope.plan import ScopePlan
 
 PROXY_UID = 65500
@@ -102,6 +103,13 @@ def _set(name: str, kind: str, elements: list[str], flags: str = "") -> list[str
 def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
     """The `out` chain accepts `ip daddr 127.0.0.0/8` as well as `oifname "lo"`: a packet that nat_out redirected still
     reports its original output interface to the filter hook, so only its rewritten destination shows it is local."""
+    gateway = IPv4Network(f"{mgmt_gateway}/32")
+    if missing := [n for n in NEVER_NETS if n not in plan.nets.never]:
+        raise RenderError(f"the plan lacks the never-list entries {[str(n) for n in missing]}")
+    for net, _, _ in plan.nets.allow:
+        if hit := overlapping(net, (*plan.nets.never, gateway)):
+            raise RenderError(f"allow network {net} overlaps {hit}, which no scope may reach")
+    never = sorted({*plan.nets.never, gateway}, key=lambda n: (n.network_address, n.prefixlen))
     allow = sorted({str(n) for n, _, _ in plan.nets.allow}, key=lambda s: (IPv4Address(s.split("/")[0]), s))
     deny = [str(n) for n, _ in plan.nets.deny]
     governed = [f"{ip} . {port}" for ip, port in sorted(plan.nets.governed)]
@@ -118,6 +126,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "table inet artex {",
         *_set("allow4", "ipv4_addr", allow, "interval"),
         *_set("deny4", "ipv4_addr", deny, "interval"),
+        *_set("never4", "ipv4_addr", [str(n) for n in never], "interval"),
         *_set("governed4", "ipv4_addr . inet_service", governed),
         "",
         "    chain nat_out {",
@@ -132,10 +141,13 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "",
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
+        f'        meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         '        oifname "lo" accept',
         "        ip daddr 127.0.0.0/8 accept",
         "        meta nfproto ipv6 drop",
         "        ct state established,related accept",
+        f'        ip daddr @never4 log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
+        f'        meta l4proto udp log group {NFLOG_GROUP} prefix "{_prefix("block", UDP_DROP)}" drop',
         *deny_rules,
         f"        meta skuid {PROXY_UID} ip daddr @allow4 accept",
         *allow_rules,

@@ -22,6 +22,7 @@ PINS = {
     Hostname("whois.iana.org"): frozenset({IPv4Address("198.51.100.21")}),
     Hostname("dns.google"): frozenset({IPv4Address("198.51.100.22")}),
     Hostname("llm.vendor.example"): frozenset({IPv4Address("198.51.100.30")}),
+    Hostname("admin.acme.test"): frozenset({IPv4Address("203.0.113.50")}),
 }
 
 

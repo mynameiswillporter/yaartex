@@ -4,7 +4,8 @@ import random
 import sys
 import unittest
 from urllib.parse import unquote
-from ipaddress import IPv4Address as IP, IPv6Network
+from dataclasses import replace
+from ipaddress import IPv4Address as IP, IPv4Network, IPv6Network
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from manifest.load import ManifestInvalid, load, parse  # noqa: E402
 from scope.compile import compile_plan, required_hosts  # noqa: E402
 from scope.model import ClientKind, Hostname, Layer, Mitm, Refuse, Splice, TargetClass, Verdict  # noqa: E402
+from scope.never import NEVER_NETS  # noqa: E402
 from scope.paths import Ambiguous, forward_target, normalize_path, path_matches  # noqa: E402
 from scope.plan import PlanError, ScopePlan  # noqa: E402
 from stream.events import EVENT_FIELDS, FIELD_ENUMS  # noqa: E402
@@ -274,6 +276,64 @@ class CompileTests(unittest.TestCase):
         m = concrete_manifest(scope__network__allow=["203.0.113.0/24"])
         plan = compile_plan(m, PINS)
         self.assertEqual(plan.dns_verdict(H).verdict, Verdict.ALLOW)
+
+    NEVER_PINS = ["172.17.0.1", "127.0.0.1", "127.255.255.254", "169.254.169.254", "169.254.0.1", "0.0.0.0", "0.1.2.3", "255.255.255.255",
+                  "224.0.0.1", "239.255.255.250", "10.200.5.1", "10.200.5.77"]
+
+    def test_refuses_a_pin_on_the_never_list_or_in_the_egress_subnet(self):
+        reserved = [IPv4Network("10.200.5.0/24")]
+        for bad in self.NEVER_PINS:
+            for host in (H, Hostname("crt.sh"), Hostname("llm.vendor.example")):
+                with self.subTest(pin=bad, host=host):
+                    pins = {**PINS, host: frozenset({IP(bad)})}
+                    with self.assertRaisesRegex(PlanError, "no scope may reach"):
+                        compile_plan(concrete_manifest(), pins, reserved)
+
+    def test_refuses_an_allow_entry_that_reaches_the_never_list(self):
+        for cidr in ("169.254.0.0/16", "169.254.169.254/32", "0.0.0.0/0", "127.0.0.0/8", "127.0.0.1/32", "224.0.0.0/4",
+                     "128.0.0.0/1", "10.200.5.0/25"):
+            with self.subTest(cidr):
+                m = concrete_manifest(scope__network__allow=[cidr, "app.acme.test"])
+                with self.assertRaisesRegex(PlanError, "no scope may reach"):
+                    compile_plan(m, PINS, [IPv4Network("10.200.5.0/24")])
+
+    def test_a_deny_entry_may_name_the_never_list(self):
+        m = concrete_manifest(scope__network__deny=["admin.acme.test", "169.254.0.0/16"])
+        self.assertIn(IPv4Network("169.254.0.0/16"), [n for n, _ in compile_plan(m, PINS).nets.deny])
+
+    def test_the_plan_carries_the_never_list_and_never_dials_it_even_when_governed(self):
+        plan = example_plan()
+        self.assertEqual(set(plan.nets.never), set(NEVER_NETS))
+        self.assertEqual(ScopePlan.from_json(plan.to_json()).nets.never, plan.nets.never)
+        open_plan = compile_plan(concrete_manifest(), {**PINS, H: frozenset({IP("127.0.0.1")})}, never=())
+        for ip in ("127.0.0.1", "169.254.169.254", "224.0.0.9", "0.0.0.0"):
+            with self.subTest(ip):
+                v = plan.flow_verdict(IP(ip), 80, ClientKind.HTTP, None)
+                self.assertIsInstance(v, Refuse)
+                self.assertEqual(v.decision.rule.render(), "builtin:never_list")
+        v = replace(open_plan, nets=replace(open_plan.nets, never=NEVER_NETS)).flow_verdict(IP("127.0.0.1"), 80, ClientKind.HTTP, None)
+        self.assertEqual(v.decision.rule.render(), "builtin:never_list")
+
+    def test_a_deny_hostname_becomes_deny_networks_at_its_pinned_addresses(self):
+        pins = {**PINS, Hostname("admin.acme.test"): frozenset({IP("203.0.113.50"), IP("203.0.113.51")})}
+        plan = compile_plan(concrete_manifest(), pins)
+        denied = {str(n): r.pointer for n, r in plan.nets.deny}
+        self.assertEqual(denied, {"203.0.113.50/32": "/scope/network/deny/0", "203.0.113.51/32": "/scope/network/deny/0"})
+        self.assertEqual(plan.network_verdict(IP("203.0.113.50"), 9090).verdict, Verdict.BLOCK)
+        self.assertEqual(plan.network_verdict(IP("203.0.113.52"), 9090).verdict, Verdict.ALLOW)
+
+    def test_a_deny_hostname_that_does_not_resolve_is_enforced_by_name_only(self):
+        pins = {h: v for h, v in PINS.items() if h != "admin.acme.test"}
+        plan = compile_plan(concrete_manifest(), pins)
+        self.assertEqual(plan.nets.deny, ())
+        self.assertEqual(plan.dns_verdict(Hostname("admin.acme.test")).verdict, Verdict.BLOCK)
+
+    def test_a_deny_hostname_on_an_app_address_is_left_to_the_proxy_and_on_another_allowed_host_is_refused(self):
+        shared_app = {**PINS, Hostname("admin.acme.test"): PINS[H]}
+        self.assertEqual(compile_plan(concrete_manifest(), shared_app).nets.deny, ())
+        shared_osint = {**PINS, Hostname("admin.acme.test"): PINS[Hostname("crt.sh")]}
+        with self.assertRaisesRegex(PlanError, "deny network"):
+            compile_plan(concrete_manifest(), shared_osint)
 
     def test_governed_is_pins_times_ports(self):
         plan = example_plan()

@@ -39,8 +39,31 @@ class H(BaseHTTPRequestHandler):
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
         self.request.sendall(b"direct:" + self.request.recv(64))
+def _udp():
+    import socket
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("203.0.113.10", 443))
+    while True:
+        d, a = u.recvfrom(2048); u.sendto(b"quic-echo:" + d, a)
+threading.Thread(target=_udp, daemon=True).start()
 threading.Thread(target=socketserver.ThreadingTCPServer(("0.0.0.0", 9090), Echo).serve_forever, daemon=True).start()
 HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+"""
+
+LOOPBACK_ECHO = """
+import socketserver
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"direct:" + self.request.recv(64))
+socketserver.ThreadingTCPServer(("127.0.0.1", 9191), Echo).serve_forever()
+"""
+
+PROXY_UID_LOOPBACK = """
+import socket
+try:
+    s = socket.create_connection(("127.0.0.1", 9191), timeout=3)
+    s.sendall(b"hi"); print(s.recv(64).decode())
+except OSError as exc:
+    print(f"error:{type(exc).__name__}")
 """
 
 CLIENT = """
@@ -70,6 +93,12 @@ def dns(name, server="9.9.9.9"):
     except OSError as exc:
         return f"error:{type(exc).__name__}"
     return f"rcode={r[3] & 15} answer={'.'.join(map(str, r[-4:])) if r[7] else '-'}"
+def udp(addr):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.sendto(b"GET /admin/x over udp/443", addr); return s.recv(100).decode()
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
 out = {
     "allowed": http("GET", "/api/ok"),
     "path_deny": http("GET", "/admin/x"),
@@ -81,6 +110,9 @@ out = {
     "dns_pinned_via_foreign_resolver": dns("app.acme.test"),
     "dns_unpinned_via_foreign_resolver": dns("evil.test", "1.1.1.1"),
     "proxy_port_directly": tcp(("127.0.0.1", 15001), b"GET / HTTP/1.1\\r\\nHost: app.acme.test:8080\\r\\n\\r\\n"),
+    "udp_443_to_governed_ip": udp(("203.0.113.10", 443)),
+    "denied_hostname_ip_inside_allowed_cidr": tcp(("203.0.113.50", 9090)),
+    "loopback_listener_as_client_uid": tcp(("127.0.0.1", 9191)),
 }
 print(json.dumps(out))
 """
@@ -113,6 +145,7 @@ def inside(work: Path) -> int:
     import asyncio
     from audit.client import EventClient
     from audit.protocol import grants
+    from ipaddress import IPv4Network
     from compose.spec import render_nft
     from scope.compile import compile_plan
     from stream.events import read_events
@@ -138,7 +171,7 @@ def inside(work: Path) -> int:
         sh("ip", "link", "set", "v0", "up")
         sh(*target_ns, "sh", "-c",
            "ip link set lo up; ip addr add 10.9.0.2/24 dev v1; ip link set v1 up; "
-           "ip addr add 203.0.113.10/32 dev lo; ip addr add 198.51.100.7/32 dev lo")
+           "ip addr add 203.0.113.10/32 dev lo; ip addr add 203.0.113.50/32 dev lo; ip addr add 198.51.100.7/32 dev lo")
         for net in ("203.0.113.0/24", "198.51.100.0/24", "default"):
             sh("ip", "route", "add", net, "via", "10.9.0.2")
 
@@ -147,7 +180,7 @@ def inside(work: Path) -> int:
         procs.append(subprocess.Popen([*target_ns, sys.executable, str(work / "target.py"), str(work / "hits.log")]))
 
         manifest = concrete_manifest(scope__app__0__host="app.acme.test:8080")
-        plan = compile_plan(manifest, PINS)
+        plan = compile_plan(manifest, PINS, reserved=[IPv4Network("10.200.0.0/24")])
         (work / "plan.json").write_text(plan.to_json())
         (work / "rules.nft").write_text(render_nft(plan, 8081, "10.200.0.1"))
         run_dir = work / "run"
@@ -161,6 +194,7 @@ def inside(work: Path) -> int:
                 break
             time.sleep(0.1)
         asyncio.run(EventClient(socks["supervisor"]).open_run(plan.manifest_digest, "sha256:" + "ab" * 32))
+        procs.append(subprocess.Popen([sys.executable, "-c", LOOPBACK_ECHO]))
 
         sh("nft", "-f", str(work / "rules.nft"))
         worker = subprocess.Popen(
@@ -184,6 +218,9 @@ def inside(work: Path) -> int:
             print(client.stderr)
             return 1
         got = json.loads(client.stdout)
+        as_proxy_uid = subprocess.run(
+            ["setpriv", f"--reuid={PROXY_UID}", f"--regid={PROXY_UID}", "--clear-groups", sys.executable, "-c",
+             PROXY_UID_LOOPBACK], capture_output=True, text=True, timeout=30).stdout.strip()
         for key, value in got.items():
             print(f"      {key:36} {value}")
 
@@ -195,6 +232,11 @@ def inside(work: Path) -> int:
         check("DNS to a foreign resolver is answered from the pins", got["dns_pinned_via_foreign_resolver"] == "rcode=0 answer=203.0.113.10", got["dns_pinned_via_foreign_resolver"])
         check("an unpinned name is NXDOMAIN", got["dns_unpinned_via_foreign_resolver"].startswith("rcode=3"), got["dns_unpinned_via_foreign_resolver"])
         check("connecting to the proxy port directly yields nothing", "target" not in got["proxy_port_directly"] and "200" not in got["proxy_port_directly"], got["proxy_port_directly"])
+
+        check("UDP to a governed address is dropped, not just unproxied", got["udp_443_to_governed_ip"] == "error:PermissionError", got["udp_443_to_governed_ip"])
+        check("an address a deny hostname resolved to is dropped inside an allowed range", got["denied_hostname_ip_inside_allowed_cidr"].startswith("error:"), got["denied_hostname_ip_inside_allowed_cidr"])
+        check("a loopback listener is reachable by the client uid", got["loopback_listener_as_client_uid"] == "direct:hi", got["loopback_listener_as_client_uid"])
+        check("the proxy uid cannot open new connections to loopback", as_proxy_uid.startswith("error:"), as_proxy_uid)
 
         hits = [json.loads(line) for line in (work / "hits.log").read_text().splitlines()]
         check("only the allowed request reached the target", [h["path"] for h in hits] == ["/api/ok"], hits)
@@ -211,7 +253,7 @@ def inside(work: Path) -> int:
                         ("block", "/scope/app/0/method_deny/0"), ("block", "builtin:host_not_governed")], rules)
         flow_rules = sorted(d["rule"] for d in decisions if d["layer"] == "network")
         check("DNS decisions are logged", "builtin:dns_unpinned" in flow_rules and "/scope/network/allow/1" in flow_rules, flow_rules)
-        check("a direct hit on the proxy port is refused and logged, not relayed", "builtin:default_drop" in flow_rules, flow_rules)
+        check("a direct hit on the proxy port is refused and logged, not relayed", "builtin:never_list" in flow_rules, flow_rules)
     finally:
         for p in reversed(procs):
             p.terminate()

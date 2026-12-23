@@ -68,6 +68,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     docker = Docker()
     if args.cmd == "provision":
         result = lifecycle.provision(args.manifest, host, secrets_mod.parse_flags(args.secret), docker)
+        for note in result.notes:
+            print(f"warning: {note}", file=sys.stderr)
         print(f"provisioned{'' if result.changed else ' (no change)'}  spec {result.engagement.spec_hash[:12]}")
         return 0
     if args.cmd == "scope":

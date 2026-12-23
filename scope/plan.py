@@ -9,12 +9,13 @@ from typing import Mapping, Sequence
 
 from scope.model import (
     AppRule, ClientKind, Decision, DEFAULT_DROP, DNS_UNPINNED, FlowVerdict, HOST_NOT_GOVERNED, Hostname,
-    Layer, Mitm, NO_SNI, PATH_AMBIGUOUS, RuleId, Splice, Refuse, TargetClass, UNPARSEABLE, Verdict,
+    Layer, Mitm, NEVER_LIST, NO_SNI, PATH_AMBIGUOUS, RuleId, Splice, Refuse, TargetClass, UNPARSEABLE, Verdict,
     dest_flow, parse_digest, pin_mismatch, Digest,
 )
+from scope.never import containing
 from scope.paths import Ambiguous, normalize_path, path_matches
 
-WIRE_VERSION = 1
+WIRE_VERSION = 2
 
 PinTable = Mapping[Hostname, frozenset[IPv4Address]]
 
@@ -29,6 +30,7 @@ class NetSets:
     allow: tuple[tuple[IPv4Network, RuleId, TargetClass], ...]
     deny: tuple[tuple[IPv4Network, RuleId], ...]
     governed: frozenset[tuple[IPv4Address, int]]
+    never: tuple[IPv4Network, ...]
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,9 @@ class ScopePlan:
     host_rules: Mapping[Hostname, tuple[RuleId, TargetClass]]
 
     def _lookup(self, ip: IPv4Address) -> tuple[Verdict, TargetClass, RuleId]:
-        """Deny wins over allow; among allows the most specific network names the rule."""
+        """The never-list beats everything, then deny beats allow; among allows the most specific network names the rule."""
+        if containing(ip, self.nets.never) is not None:
+            return Verdict.BLOCK, TargetClass.THIRD_PARTY, NEVER_LIST
         for net, rule in self.nets.deny:
             if ip in net:
                 return Verdict.BLOCK, TargetClass.TARGET, rule
@@ -70,6 +74,8 @@ class ScopePlan:
         self, ip: IPv4Address, port: int, kind: ClientKind, sni: Hostname | None
     ) -> FlowVerdict:
         dest = dest_flow(ip, port)
+        if containing(ip, self.nets.never) is not None:
+            return Refuse(self.network_verdict(ip, port))
         if (ip, port) not in self.nets.governed:
             d = self.network_verdict(ip, port)
             return Splice(d) if d.verdict is Verdict.ALLOW else Refuse(d)
@@ -138,6 +144,7 @@ class ScopePlan:
                 "allow": [[str(n), r.pointer, t.value] for n, r, t in self.nets.allow],
                 "deny": [[str(n), r.pointer] for n, r in self.nets.deny],
                 "governed": sorted([str(ip), port] for ip, port in self.nets.governed),
+                "never": [str(n) for n in self.nets.never],
                 "app": [
                     {"index": a.index, "host": a.host, "ports": sorted(a.ports),
                      "path_deny": list(a.path_deny), "method_deny": list(a.method_deny)}
@@ -168,6 +175,7 @@ class ScopePlan:
                 allow=tuple((IPv4Network(n), RuleId(r), TargetClass(t)) for n, r, t in raw["allow"]),
                 deny=tuple((IPv4Network(n), RuleId(r)) for n, r in raw["deny"]),
                 governed=frozenset((IPv4Address(ip), port) for ip, port in raw["governed"]),
+                never=tuple(IPv4Network(n) for n in raw["never"]),
             ),
             app={a.host: a for a in apps},
             deny_hosts={Hostname(h): RuleId(r) for h, r in raw["deny_hosts"].items()},

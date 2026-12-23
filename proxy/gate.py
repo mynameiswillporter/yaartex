@@ -24,6 +24,7 @@ from audit.client import AuditUnavailable, EventClient
 from proxy import dns, flow, tls
 from proxy.decisions import DecisionLog
 from scope.model import Decision, Layer, RuleId, TargetClass, Verdict
+from scope.never import NEVER_NETS
 from scope.plan import PlanError, ScopePlan
 
 log = logging.getLogger("gate")
@@ -39,6 +40,8 @@ def load_plan(path: Path, expected_digest: str) -> ScopePlan:
     plan = ScopePlan.from_json(path.read_text())
     if plan.manifest_digest != expected_digest:
         raise PlanError(f"scope plan is for {plan.manifest_digest}, run is {expected_digest}")
+    if missing := [n for n in NEVER_NETS if n not in plan.nets.never]:
+        raise PlanError(f"scope plan lacks the never-list entries {[str(n) for n in missing]}")
     return plan
 
 
@@ -107,7 +110,7 @@ async def run_worker(args: argparse.Namespace) -> None:
 
     decisions = DecisionLog(client, on_gap)
     leaves = tls.load_leaves(args.leaf_dir, sorted(plan.app)) if args.leaf_dir else {}
-    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, flow.make_connect(tls.upstream_context(args.upstream_ca)), leaves)
+    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never), leaves)
     acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
     await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
     await client.ping()
