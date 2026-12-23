@@ -51,6 +51,9 @@ class ImageProfile:
     cap_add: tuple[str, ...]
     postgres_image: str
     postgres_app_password_secret: str
+    runner_image: str
+    worker_image: str
+    egress_proxy_image: str
 
 
 def check_profile(profile: ImageProfile) -> None:
@@ -95,6 +98,9 @@ def parse_profile(raw: Mapping[str, object]) -> ImageProfile:
         cap_add=tuple(raw.get("cap_add", ())),
         postgres_image=str(raw["postgres_image"]),
         postgres_app_password_secret=str(raw["postgres_app_password_secret"]),
+        runner_image=parse_digest(raw["runner_image"]),
+        worker_image=parse_digest(raw["worker_image"]),
+        egress_proxy_image=parse_digest(raw["egress_proxy_image"]),
     )
     check_profile(profile)
     return profile

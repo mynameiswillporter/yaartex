@@ -23,6 +23,12 @@ services:
     - /etc/artex/ulogd.conf
     - --proxy-uid
     - '65500'
+    - --egress-subnet
+    - 10.201.5.0/24
+    - --router
+    - 10.201.5.2
+    - --egress-addr
+    - 10.201.5.3
     cap_drop:
     - ALL
     cap_add:
@@ -34,10 +40,17 @@ services:
     - no-new-privileges:true
     sysctls:
       net.ipv6.conf.all.disable_ipv6: '1'
+      net.ipv4.ip_forward: '0'
+      net.ipv4.conf.all.arp_ignore: '1'
     dns:
     - 127.0.0.1
     networks:
-    - egress
+      wan:
+        gw_priority: 100
+      egress:
+        ipv4_address: 10.201.5.3
+      runner:
+        ipv4_address: 10.202.235.3
     ports:
     - 127.0.0.1:8081:8081
     volumes:
@@ -68,7 +81,9 @@ services:
       - --socket
       - /run/audit/proxy/audit.sock
       - --rules-sha
-      - 0ecf93db6063033e8a1913317adf50916713cde9cc04ee497973394895b5fc0c
+      - 5ea7298a4b06157050a1942f9b1d873f0d884ed96330c5c89f21a128f39230f4
+      - --egress-addr
+      - 10.201.5.3
       interval: 5s
       timeout: 3s
       retries: 6
@@ -174,11 +189,16 @@ services:
       ARTEX_LLM_URL: https://llm.vendor.example/v1
       ARTEX_SANDBOX: required
       ARTEX_TURBO: 'off'
+      ARTEX_RUNNER_URL: http://10.202.235.2:8789
     volumes:
     - type: bind
       source: /srv/artex/acme-2026-12/bundles/0123456789abcdef.pem
       target: /etc/ssl/certs/ca-certificates.crt
       read_only: true
+    - type: bind
+      source: /srv/artex/acme-2026-12/data
+      target: /app/data
+      read_only: false
     depends_on:
       gate:
         condition: service_healthy
@@ -186,12 +206,83 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      artex-runner:
+        condition: service_healthy
+    restart: 'no'
+  artex-runner:
+    image: sha256:1111111111111111111111111111111111111111111111111111111111111111
+    networks:
+      runner:
+        ipv4_address: 10.202.235.2
+    env_file:
+    - /srv/artex/acme-2026-12/secrets/runner.env
+    environment:
+      DOCKER_SOCK: /var/run/docker.sock
+      ARTEX_WORKER_IMAGE: sha256:2222222222222222222222222222222222222222222222222222222222222222
+      ARTEX_EGRESS_PROXY_IMAGE: sha256:3333333333333333333333333333333333333333333333333333333333333333
+      ARTEX_WORKSPACE_ROOT: /app/data/tasks
+      ARTEX_HOST_WORKSPACE_ROOT: /srv/artex/acme-2026-12/data/tasks
+      ARTEX_AUDIT_ROOT: /app/data/egress-audit
+      ARTEX_HOST_AUDIT_ROOT: /srv/artex/acme-2026-12/data/egress-audit
+      ARTEX_LANDLOCK: required
+      ARTEX_RUNNER_BACKEND: docker
+      ARTEX_EGRESS_NET: artex-acme-2026-12-egress
+      ARTEX_TASK_NET_PREFIX: artex-acme-2026-12-task-
+      ARTEX_TASK_DNS: 10.201.5.2
+      ARTEX_CAPTURE_UPSTREAM: ''
+    cap_drop:
+    - ALL
+    cap_add:
+    - CHOWN
+    security_opt:
+    - no-new-privileges:true
+    volumes:
+    - type: bind
+      source: /var/run/docker.sock
+      target: /var/run/docker.sock
+      read_only: false
+    - type: bind
+      source: /srv/artex/acme-2026-12/data/tasks
+      target: /app/data/tasks
+      read_only: false
+    - type: bind
+      source: /srv/artex/acme-2026-12/data/egress-audit
+      target: /app/data/egress-audit
+      read_only: false
+    depends_on:
+      gate:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - 'curl -fsS -H "Authorization: Bearer $$ARTEX_RUNNER_TOKEN" http://127.0.0.1:8789/v1/health'
+      interval: 5s
+      timeout: 3s
+      retries: 12
     restart: 'no'
 networks:
-  egress:
+  wan:
     ipam:
       config:
       - subnet: 10.200.247.0/24
         gateway: 10.200.247.1
+  egress:
+    name: artex-acme-2026-12-egress
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: 'true'
+      com.docker.network.bridge.name: axegf705eb13
+    ipam:
+      config:
+      - subnet: 10.201.5.0/24
+        gateway: 10.201.5.2
+    labels:
+      artex-v1.engagement: acme-2026-12
+      artex-v1.role: egress-net
+  runner:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.202.235.0/24
 volumes:
   pgdata: {}

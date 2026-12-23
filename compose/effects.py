@@ -66,6 +66,29 @@ class Docker:
                 raise DockerError(f"{path} in {ref} is not a regular file")
             return data.read()
 
+    def runner_made(self, egress_net: str, task_net_prefix: str) -> tuple[list[str], list[str]]:
+        """Containers and networks ARTEX's runner made for this engagement: whatever is on its egress network or on a
+        task network under its prefix. The runner makes them outside compose, so compose cannot remove them."""
+        nets = self._docker("network", "ls", "--format", "{{.Name}}", check=False).stdout.decode().split()
+        mine = [n for n in nets if n.startswith(task_net_prefix)]
+        containers: dict[str, None] = {}
+        for net in [egress_net, *mine]:
+            out = self._docker("ps", "-aq", "--filter", f"network={net}", check=False).stdout.decode().split()
+            containers.update(dict.fromkeys(out))
+        return list(containers), mine
+
+    def remove_runner_made(self, egress_net: str, task_net_prefix: str) -> None:
+        containers, nets = self.runner_made(egress_net, task_net_prefix)
+        if containers:
+            self._docker("rm", "-f", *containers, check=False)
+        for net in nets:
+            self._docker("network", "rm", net, check=False)
+
+    def force_remove(self, path: Path, image: str) -> None:
+        """Remove a tree whose files belong to another uid (a task's workspace, chowned by the runner to its worker), by
+        a container that owns them."""
+        self._docker("run", "--rm", "--network", "none", "-v", f"{path.parent}:/parent", "--entrypoint", "rm", image, "-rf", f"/parent/{path.name}")
+
     def up(self, compose_file: Path, services: list[str]) -> None:
         self._compose(compose_file, "up", "-d", *services)
 
@@ -93,6 +116,40 @@ class Docker:
                 continue
             return ServiceStatus(row.get("State", "unknown"), row.get("Health") or "none")
         return ServiceStatus("missing", "none")
+
+
+class HostFence:
+    """The host-side DOCKER-USER rule on the egress bridge. Rootless Docker keeps its iptables in the daemon's own
+    network namespace, so the rule goes in through nsenter; a rootful daemon's are the host's."""
+
+    def __init__(self, runner=subprocess.run, enter: tuple[str, ...] = ()) -> None:
+        self._run = runner
+        self._enter = enter
+
+    @classmethod
+    def for_daemon(cls, rootless: bool, runtime_dir: Path | None = None, runner=subprocess.run) -> "HostFence":
+        if not rootless:
+            return cls(runner)
+        pid = ((runtime_dir or Path(os.environ["XDG_RUNTIME_DIR"])) / "dockerd-rootless" / "child_pid").read_text().strip()
+        return cls(runner, ("nsenter", "-t", pid, "-U", "-n", "--preserve-credentials"))
+
+    def _iptables(self, flag: str, rule: tuple[str, ...], check: bool = True) -> subprocess.CompletedProcess:
+        chain, *rest = rule
+        proc = self._run([*self._enter, "iptables", flag, chain, *rest], capture_output=True)
+        if check and proc.returncode != 0:
+            raise DockerError(f"iptables {flag} {chain} failed: {proc.stderr.decode(errors='replace').strip()}")
+        return proc
+
+    def holds(self, rule: tuple[str, ...]) -> bool:
+        return self._iptables("-C", rule, check=False).returncode == 0
+
+    def ensure(self, rule: tuple[str, ...]) -> None:
+        if not self.holds(rule):
+            self._iptables("-I", rule)
+
+    def remove(self, rule: tuple[str, ...]) -> None:
+        while self.holds(rule):
+            self._iptables("-D", rule)
 
 
 class Resolver:

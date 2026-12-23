@@ -10,7 +10,7 @@ from pathlib import Path
 
 from audit.client import AuditUnavailable
 from compose import lifecycle, secrets as secrets_mod
-from compose.effects import Docker
+from compose.effects import Docker, HostFence
 from compose.image import ProfileMissing
 from manifest.load import Manifest, ManifestInvalid, load
 from scope.compile import compile_plan, llm_endpoint, required_hosts
@@ -75,17 +75,18 @@ def _dispatch(args: argparse.Namespace) -> int:
            if args.cmd == "provision" else {}),
     )
     docker = Docker()
+    if args.cmd == "scope":
+        return _explain(args, host)
+    fence = HostFence.for_daemon(docker.rootless()) if args.cmd in ("provision", "run", "teardown") else None
     if args.cmd == "provision":
-        result = lifecycle.provision(args.manifest, host, secrets_mod.parse_flags(args.secret), docker)
+        result = lifecycle.provision(args.manifest, host, secrets_mod.parse_flags(args.secret), docker, fence)
         for note in result.notes:
             print(f"warning: {note}", file=sys.stderr)
         print(f"provisioned{'' if result.changed else ' (no change)'}  spec {result.engagement.spec_hash[:12]}")
         return 0
-    if args.cmd == "scope":
-        return _explain(args, host)
     eng = lifecycle.Engagement.open(host, args.engagement)
     if args.cmd == "run":
-        r = lifecycle.run(eng, docker)
+        r = lifecycle.run(eng, docker, fence)
         print(f"run {r.run_id} ended  quiescence_reason={r.quiescence_reason}  events={r.events}  scope.decision={dict(r.decisions)}")
     elif args.cmd == "stop":
         lifecycle.stop(eng, docker)
@@ -96,7 +97,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         for name, state in s.services.items():
             print(f"  {name:13} {state}")
     else:
-        kept = lifecycle.teardown(eng, docker, args.evidence_dir, args.accept_unclosed)
+        kept = lifecycle.teardown(eng, docker, fence, args.evidence_dir, args.accept_unclosed)
         print("evidence   " + (", ".join(map(str, kept)) or "none") + "\nremoved    stack, volumes, CA key, secrets, engagement dir")
     return 0
 

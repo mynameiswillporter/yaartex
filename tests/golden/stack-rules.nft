@@ -34,6 +34,18 @@ table inet artex {
         ip daddr . tcp dport @governed4 redirect to :15001
     }
 
+    chain nat_pre {
+        type nat hook prerouting priority -100; policy accept;
+        ip saddr 10.201.5.0/24 udp dport 53 redirect to :5353
+        ip saddr 10.201.5.0/24 tcp dport 53 redirect to :5353
+        ip saddr 10.201.5.0/24 meta l4proto tcp redirect to :15001
+    }
+
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+        ip saddr 10.201.5.0/24 ct state new limit rate 20/second burst 50 packets log group 7 prefix "F:block:builtin:default_drop"
+    }
+
     chain out {
         type filter hook output priority 0; policy drop;
         meta mark 0x41525458 ip daddr 127.0.0.0/8 ct state new log group 7 prefix "S:block:builtin:never_list" drop
@@ -41,6 +53,7 @@ table inet artex {
         ip daddr 127.0.0.0/8 accept
         meta nfproto ipv6 drop
         ct state established,related accept
+        ip daddr 10.202.235.2 tcp dport 8789 accept
         ip daddr @never4 log group 7 prefix "S:block:builtin:never_list" drop
         meta l4proto udp log group 7 prefix "S:block:builtin:udp_drop" drop
         ip daddr 203.0.113.50/32 log group 7 prefix "S:block:/scope/network/deny/0" drop
@@ -59,5 +72,8 @@ table inet artex {
         iifname "lo" accept
         ct state established,related accept
         ip saddr 10.200.247.1 tcp dport 8081 accept
+        ip saddr 10.201.5.0/24 tcp dport 15001 accept
+        ip saddr 10.201.5.0/24 udp dport 5353 accept
+        ip saddr 10.201.5.0/24 tcp dport 5353 accept
     }
 }

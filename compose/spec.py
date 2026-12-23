@@ -10,7 +10,8 @@ from typing import Mapping
 import yaml
 
 from compose.image import FORCED_ENV, ImageProfile, ProfileInvalid, check_profile, render_env
-from scope.model import NEVER_LIST, PROXY_MARK, RuleId, UDP_DROP
+from compose.topology import RUNNER_PORT, WAN_GW_PRIORITY, Topology, topology_for
+from scope.model import DEFAULT_DROP, NEVER_LIST, PROXY_MARK, RuleId, UDP_DROP
 from scope.never import NEVER_NETS, overlapping
 from scope.plan import ScopePlan
 
@@ -18,6 +19,7 @@ PROXY_UID = 65500
 PROXY_PORT = 15001
 DNS_PORT = 5353
 NFLOG_GROUP = 7
+FORWARD_LOG_RATE = "20/second burst 50 packets"
 MAX_LOG_PREFIX = 63
 IN_GATE = Path("/etc/artex")
 LEAF_IN_GATE = Path("/etc/artex-leaf")
@@ -27,6 +29,11 @@ PG_INIT_NAME = "pg-init-app-role.sh"
 PG_INIT_IN_IMAGE = Path("/docker-entrypoint-initdb.d") / PG_INIT_NAME
 PG_HBA_NAME = "pg_hba.conf"
 PG_HBA_IN_IMAGE = Path("/etc/artex-postgres") / PG_HBA_NAME
+DOCKER_SOCK_IN_RUNNER = Path("/var/run/docker.sock")
+DATA_IN_PANEL = Path("/app/data")
+TASKS_IN_RUNNER = DATA_IN_PANEL / "tasks"
+AUDIT_IN_RUNNER = DATA_IN_PANEL / "egress-audit"
+RUNNER_ONLY_ENV = {"ARTEX_LANDLOCK": "required", "ARTEX_RUNNER_BACKEND": "docker"}
 
 
 class RenderError(ValueError):
@@ -48,6 +55,12 @@ class Layout:
     def audit(self) -> Path: return self.root / "audit"
     @property
     def secrets(self) -> Path: return self.root / "secrets"
+    @property
+    def data(self) -> Path: return self.root / "data"
+    @property
+    def tasks(self) -> Path: return self.data / "tasks"
+    @property
+    def egress_audit(self) -> Path: return self.data / "egress-audit"
     @property
     def bundles(self) -> Path: return self.root / "bundles"
     @property
@@ -87,14 +100,9 @@ class StackSpec:
         return h.hexdigest()
 
 
-def egress_subnet(engagement_id: str) -> tuple[str, str]:
-    """A /24 per engagement from 10.200.0.0/16, derived from the id so a rerun renders the same bytes."""
-    n = hashlib.sha256(engagement_id.encode()).digest()[0]
-    return f"10.200.{n}.0/24", f"10.200.{n}.1"
-
-
-def _prefix(verdict: str, rule: RuleId) -> str:
-    text = f"S:{verdict}:{rule.render()}"
+def _prefix(verdict: str, rule: RuleId, origin: str = "S") -> str:
+    """`S` marks the gate namespace's own traffic and `F` a packet a task proxy sent across the egress network."""
+    text = f"{origin}:{verdict}:{rule.render()}"
     if len(text.encode()) > MAX_LOG_PREFIX:
         raise RenderError(f"rule id too long for an nflog prefix ({MAX_LOG_PREFIX} bytes): {rule.render()}")
     return text
@@ -108,10 +116,17 @@ def _set(name: str, kind: str, elements: list[str], flags: str = "") -> list[str
     return [f"    set {name} {{\n        type {kind}\n{flag_line}{body}    }}"]
 
 
-def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
+def render_nft(plan: ScopePlan, console_port: int, topo: Topology) -> str:
     """The `out` chain accepts `ip daddr 127.0.0.0/8` as well as `oifname "lo"`: a packet that nat_out redirected still
-    reports its original output interface to the filter hook, so only its rewritten destination shows it is local."""
+    reports its original output interface to the filter hook, so only its rewritten destination shows it is local.
+
+    The gate is also the egress network's router, and routes nothing. `nat_pre` redirects every TCP flow a task proxy
+    sends to the scope proxy and every port-53 flow to the pinned resolver, whatever they were addressed to, so the
+    forwarding path carries nothing and `forward` drops what is left. Rules match the egress subnet, not an interface
+    name, because Docker swaps interface names across restarts."""
+    mgmt_gateway = str(topo.wan_gateway)
     gateway = IPv4Network(f"{mgmt_gateway}/32")
+    egress, runner = topo.egress, topo.runner
     if missing := [n for n in NEVER_NETS if n not in plan.nets.never]:
         raise RenderError(f"the plan lacks the never-list entries {[str(n) for n in missing]}")
     for net, _, _ in plan.nets.allow:
@@ -147,6 +162,18 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         f"        ip daddr . tcp dport @governed4 redirect to :{PROXY_PORT}",
         "    }",
         "",
+        "    chain nat_pre {",
+        "        type nat hook prerouting priority -100; policy accept;",
+        f"        ip saddr {egress} udp dport 53 redirect to :{DNS_PORT}",
+        f"        ip saddr {egress} tcp dport 53 redirect to :{DNS_PORT}",
+        f"        ip saddr {egress} meta l4proto tcp redirect to :{PROXY_PORT}",
+        "    }",
+        "",
+        "    chain forward {",
+        "        type filter hook forward priority 0; policy drop;",
+        f'        ip saddr {egress} ct state new limit rate {FORWARD_LOG_RATE} log group {NFLOG_GROUP} prefix "{_prefix("block", DEFAULT_DROP, "F")}"',
+        "    }",
+        "",
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
         f'        meta mark {PROXY_MARK:#x} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
@@ -154,6 +181,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "        ip daddr 127.0.0.0/8 accept",
         "        meta nfproto ipv6 drop",
         "        ct state established,related accept",
+        f"        ip daddr {runner} tcp dport {RUNNER_PORT} accept",
         f'        ip daddr @never4 log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         f'        meta l4proto udp log group {NFLOG_GROUP} prefix "{_prefix("block", UDP_DROP)}" drop',
         *deny_rules,
@@ -167,6 +195,9 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         '        iifname "lo" accept',
         "        ct state established,related accept",
         f"        ip saddr {mgmt_gateway} tcp dport {console_port} accept",
+        f"        ip saddr {egress} tcp dport {PROXY_PORT} accept",
+        f"        ip saddr {egress} udp dport {DNS_PORT} accept",
+        f"        ip saddr {egress} tcp dport {DNS_PORT} accept",
         "    }",
         "}",
     ]
@@ -178,6 +209,10 @@ def render_deny_all() -> str:
         "table inet artex",
         "delete table inet artex",
         "table inet artex {",
+        "    chain forward {",
+        "        type filter hook forward priority 0; policy drop;",
+        "    }",
+        "",
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
         '        oifname "lo" accept',
@@ -251,6 +286,7 @@ def render_compose(
     gid: int,
     rules_sha: str,
     plain_env: Mapping[str, str],
+    docker_sock: Path,
 ) -> dict:
     if profile.uid == PROXY_UID:
         raise RenderError("the ARTEX uid equals the proxy uid, which would exempt ARTEX from the redirect")
@@ -259,7 +295,7 @@ def render_compose(
         env = render_env(profile, plain_env)
     except ProfileInvalid as exc:
         raise RenderError(str(exc)) from exc
-    subnet, gateway = egress_subnet(engagement_id)
+    topo = topology_for(engagement_id)
     digest = plan.manifest_digest
     proxy_socket = SOCKET_DIR / "proxy" / "audit.sock"
     gate_mounts = [
@@ -273,6 +309,7 @@ def render_compose(
         "--leaf-dir", str(LEAF_IN_GATE), "--rules", str(IN_GATE / "rules.nft"),
         "--deny-all", str(IN_GATE / "deny-all.nft"), "--ulogd-conf", str(IN_GATE / "ulogd.conf"),
         "--proxy-uid", str(PROXY_UID),
+        "--egress-subnet", str(topo.egress), "--router", str(topo.router), "--egress-addr", str(topo.egress_gate),
     ]
     if upstream_ca is not None:
         gate_mounts.append(_bind(upstream_ca, UPSTREAM_CA_IN_GATE))
@@ -290,15 +327,24 @@ def render_compose(
                 "cap_drop": ["ALL"],
                 "cap_add": ["NET_ADMIN", "SETUID", "SETGID", "KILL"],
                 "security_opt": ["no-new-privileges:true"],
-                "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"},
+                "sysctls": {
+                    "net.ipv6.conf.all.disable_ipv6": "1",
+                    "net.ipv4.ip_forward": "0",
+                    "net.ipv4.conf.all.arp_ignore": "1",
+                },
                 "dns": ["127.0.0.1"],
-                "networks": ["egress"],
+                "networks": {
+                    "wan": {"gw_priority": WAN_GW_PRIORITY},
+                    "egress": {"ipv4_address": str(topo.egress_gate)},
+                    "runner": {"ipv4_address": str(topo.runner_gate)},
+                },
                 "ports": [f"{console_bind}:{profile.console_port}:{profile.console_port}"],
                 "volumes": gate_mounts,
                 "tmpfs": ["/run/gate"],
                 "depends_on": {"audit-writer": {"condition": "service_healthy"}},
                 "healthcheck": {
-                    "test": ["CMD", "python", "-m", "proxy.gate", "health", "--socket", str(proxy_socket), "--rules-sha", rules_sha],
+                    "test": ["CMD", "python", "-m", "proxy.gate", "health", "--socket", str(proxy_socket), "--rules-sha", rules_sha,
+                             "--egress-addr", str(topo.egress_gate)],
                     "interval": "5s", "timeout": "3s", "retries": 6,
                 },
                 "restart": "no",
@@ -346,17 +392,51 @@ def render_compose(
                 "user": f"{profile.uid}:{profile.uid}",
                 **artex_caps,
                 "env_file": [str(layout.secrets / "artex.env")],
-                "environment": {**{k: ca_target for k in profile.ca_env}, **env, **FORCED_ENV},
-                "volumes": [_bind(layout.bundles / bundle_sources[p], p) for p in profile.trust_bundles],
+                "environment": {**{k: ca_target for k in profile.ca_env}, **env, **FORCED_ENV, "ARTEX_RUNNER_URL": topo.runner_url},
+                "volumes": [
+                    *(_bind(layout.bundles / bundle_sources[p], p) for p in profile.trust_bundles),
+                    _bind(layout.data, DATA_IN_PANEL, read_only=False),
+                ],
                 "depends_on": {
                     "gate": {"condition": "service_healthy"},
                     "audit-writer": {"condition": "service_healthy"},
                     "postgres": {"condition": "service_healthy"},
+                    "artex-runner": {"condition": "service_healthy"},
+                },
+                "restart": "no",
+            },
+            "artex-runner": {
+                "image": profile.runner_image,
+                "networks": {"runner": {"ipv4_address": str(topo.runner)}},
+                "env_file": [str(layout.secrets / "runner.env")],
+                "environment": {
+                    "DOCKER_SOCK": str(DOCKER_SOCK_IN_RUNNER),
+                    "ARTEX_WORKER_IMAGE": profile.worker_image,
+                    "ARTEX_EGRESS_PROXY_IMAGE": profile.egress_proxy_image,
+                    "ARTEX_WORKSPACE_ROOT": str(TASKS_IN_RUNNER),
+                    "ARTEX_HOST_WORKSPACE_ROOT": str(layout.tasks),
+                    "ARTEX_AUDIT_ROOT": str(AUDIT_IN_RUNNER),
+                    "ARTEX_HOST_AUDIT_ROOT": str(layout.egress_audit),
+                    **RUNNER_ONLY_ENV,
+                    **topo.runner_env(),
+                },
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN"],
+                "security_opt": ["no-new-privileges:true"],
+                "volumes": [
+                    _bind(docker_sock, DOCKER_SOCK_IN_RUNNER, read_only=False),
+                    _bind(layout.tasks, TASKS_IN_RUNNER, read_only=False),
+                    _bind(layout.egress_audit, AUDIT_IN_RUNNER, read_only=False),
+                ],
+                "depends_on": {"gate": {"condition": "service_healthy"}},
+                "healthcheck": {
+                    "test": ["CMD-SHELL", f'curl -fsS -H "Authorization: Bearer $$ARTEX_RUNNER_TOKEN" http://127.0.0.1:{RUNNER_PORT}/v1/health'],
+                    "interval": "5s", "timeout": "3s", "retries": 12,
                 },
                 "restart": "no",
             },
         },
-        "networks": {"egress": {"ipam": {"config": [{"subnet": subnet, "gateway": gateway}]}}},
+        "networks": {"wan": topo.wan_network(), "egress": topo.egress_network(), "runner": topo.runner_network()},
         "volumes": {"pgdata": {}},
     }
 
@@ -375,13 +455,13 @@ def build_stack_spec(
     uid: int = 1000,
     gid: int = 1000,
     plain_env: Mapping[str, str],
+    docker_sock: Path = Path("/var/run/docker.sock"),
 ) -> StackSpec:
-    _, gateway = egress_subnet(engagement_id)
-    rules = render_nft(plan, profile.console_port, gateway)
+    rules = render_nft(plan, profile.console_port, topology_for(engagement_id))
     compose = render_compose(
         plan, engagement_id, profile, layout, artex_image=artex_image, gate_image=gate_image,
         bundle_sources=bundle_sources, console_bind=console_bind, upstream_ca=upstream_ca, uid=uid, gid=gid,
-        rules_sha=hashlib.sha256(rules.encode()).hexdigest(), plain_env=plain_env,
+        rules_sha=hashlib.sha256(rules.encode()).hexdigest(), plain_env=plain_env, docker_sock=docker_sock,
     )
     return StackSpec(
         plan_json=plan.to_json(),

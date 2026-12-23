@@ -67,4 +67,7 @@ def make_profile():
         "cap_add": [],
         "postgres_image": "postgres@sha256:" + "cd" * 32,
         "postgres_app_password_secret": "db_password",
+        "runner_image": "sha256:" + "11" * 32,
+        "worker_image": "sha256:" + "22" * 32,
+        "egress_proxy_image": "sha256:" + "33" * 32,
     })

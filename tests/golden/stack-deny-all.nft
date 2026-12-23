@@ -1,6 +1,10 @@
 table inet artex
 delete table inet artex
 table inet artex {
+    chain forward {
+        type filter hook forward priority 0; policy drop;
+    }
+
     chain out {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept

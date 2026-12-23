@@ -18,3 +18,6 @@ console_port: 8081
 cap_add: []                      # capabilities the image needs back after `cap_drop: ALL`; only those on the allowlist in compose/image.py
 postgres_image: postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000
 postgres_app_password_secret: db_password   # the non-superuser role's password; the superuser's is generated and never reaches ARTEX
+runner_image: sha256:0000000000000000000000000000000000000000000000000000000000000000        # the build's own artex-runner; the only service that gets the engine socket
+worker_image: sha256:0000000000000000000000000000000000000000000000000000000000000000        # runs agent commands, one per task, on the runner's own task network
+egress_proxy_image: sha256:0000000000000000000000000000000000000000000000000000000000000000  # one per task, on the egress network the gate routes

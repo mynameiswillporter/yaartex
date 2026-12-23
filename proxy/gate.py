@@ -16,12 +16,12 @@ import socket
 import subprocess
 import sys
 import time
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import Callable
 
 from audit.client import AuditUnavailable, EventClient
-from proxy import dns, flow, tls
+from proxy import dns, flow, router, tls
 from proxy.decisions import DecisionLog
 from scope.model import Decision, LOCAL, Layer, RuleId, TargetClass, Verdict, parse_source
 from scope.never import NEVER_NETS
@@ -129,16 +129,20 @@ async def run_worker(args: argparse.Namespace) -> None:
         flow.mark_socket(probe)
     connect = flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never, mark=True)
     deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, connect, leaves)
-    acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
+    local = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
+    task_proxies = await flow.serve(deps, str(args.egress_addr), PROXY_PORT, attribute_peer=True)
     await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
+    await dns.serve(plan, decisions, str(args.egress_addr), DNS_PORT, attribute_peer=True)
     await client.ping()
-    await asyncio.gather(tail(NETLOG, decisions, on_gap), acceptor.task)
+    await asyncio.gather(tail(NETLOG, decisions, on_gap), local.task, task_proxies.task)
 
 
 def supervise(args: argparse.Namespace) -> int:
     plan = load_plan(args.plan, args.digest)
     rules = args.rules.read_text()
     sh = lambda *cmd: subprocess.run(cmd, check=True)
+    iface = router.claim(args.router, args.egress_subnet)
+    print(f"gate holds {args.router} on {iface}", file=sys.stderr, flush=True)
     sh("nft", "-f", str(args.rules))
     READY.parent.mkdir(parents=True, exist_ok=True)
     ulogd_conf = READY.parent / "ulogd.conf"
@@ -146,7 +150,8 @@ def supervise(args: argparse.Namespace) -> int:
     ulogd = subprocess.Popen(["ulogd", "-c", str(ulogd_conf)])
     worker = subprocess.Popen(worker_command(
         args.proxy_uid, sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
-        "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
+        "--socket", str(args.socket), "--egress-addr", str(args.egress_addr),
+        *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
         *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else []),
     ))
     READY.write_text(hashlib.sha256(rules.encode()).hexdigest())
@@ -179,7 +184,8 @@ def health(args: argparse.Namespace) -> int:
     if not (READY.exists() and READY.read_text() == args.rules_sha):
         return 1
     try:
-        socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=1).close()
+        for addr in ("127.0.0.1", str(args.egress_addr)):
+            socket.create_connection((addr, PROXY_PORT), timeout=1).close()
         asyncio.run(EventClient(args.socket, timeout_s=1).ping())
     except (OSError, AuditUnavailable):
         return 1
@@ -196,14 +202,18 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--socket", type=Path, required=True)
         p.add_argument("--leaf-dir", type=Path)
         p.add_argument("--upstream-ca", type=Path)
+        p.add_argument("--egress-addr", type=IPv4Address, required=True)
         if name == "supervise":
             p.add_argument("--rules", type=Path, required=True)
             p.add_argument("--deny-all", type=Path, required=True)
             p.add_argument("--ulogd-conf", type=Path, required=True)
             p.add_argument("--proxy-uid", type=int, required=True)
+            p.add_argument("--egress-subnet", type=IPv4Network, required=True)
+            p.add_argument("--router", type=IPv4Address, required=True)
     h = sub.add_parser("health")
     h.add_argument("--socket", type=Path, required=True)
     h.add_argument("--rules-sha", required=True)
+    h.add_argument("--egress-addr", type=IPv4Address, required=True)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     if args.cmd == "health":
