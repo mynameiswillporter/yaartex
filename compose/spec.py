@@ -313,6 +313,7 @@ def render_compose(
                 "command": ["postgres", "-c", "listen_addresses=127.0.0.1"],
                 "network_mode": "service:gate",
                 "env_file": [str(layout.secrets / "postgres.env")],
+                "environment": {"POSTGRES_INITDB_ARGS": "--auth-host=scram-sha-256 --auth-local=scram-sha-256"},
                 "cap_drop": ["ALL"],
                 "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
                 "security_opt": ["no-new-privileges:true"],
