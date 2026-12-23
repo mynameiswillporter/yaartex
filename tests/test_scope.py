@@ -476,6 +476,13 @@ class DecisionContractTests(unittest.TestCase):
             if etype == "scope.decision":
                 self.assertIn(fields[name], allowed)
 
+    def test_source_is_local_or_a_dotted_ipv4_address(self):
+        from scope.model import LOCAL, parse_source
+        self.assertEqual((parse_source("local"), parse_source("10.201.5.7")), (LOCAL, "10.201.5.7"))
+        for bad in ("", "10.201.5", "::1", "task-1", "10.201.5.7/24", "LOCAL"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                parse_source(bad)
+
     def test_scope_enums_equal_stream_enums(self):
         self.assertEqual({e.value for e in Layer}, FIELD_ENUMS[("scope.decision", "layer")])
         self.assertEqual({e.value for e in Verdict}, FIELD_ENUMS[("scope.decision", "verdict")])

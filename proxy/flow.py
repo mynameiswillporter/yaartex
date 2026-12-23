@@ -6,7 +6,7 @@ import logging
 import socket
 import ssl
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, IPv4Network
 from typing import Callable, Mapping, Sequence
 
@@ -14,7 +14,10 @@ from audit.client import AuditUnavailable
 from proxy import http1
 from proxy.decisions import DecisionLog
 from proxy.tls import MAX_PEEK, classify
-from scope.model import PROXY_MARK, Decision, Hostname, Layer, Mitm, Refuse, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict
+from scope.model import (
+    LOCAL, PROXY_MARK, Decision, Hostname, Layer, Mitm, Refuse, Source, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict,
+    parse_source,
+)
 from scope.never import containing
 from scope.plan import ScopePlan
 
@@ -83,8 +86,9 @@ async def peek(sock: socket.socket):
     return None
 
 
-async def serve_flow(deps: FlowDeps, conn: socket.socket) -> None:
+async def serve_flow(deps: FlowDeps, conn: socket.socket, source: Source = LOCAL) -> None:
     conn.setblocking(False)
+    deps = replace(deps, log=deps.log.for_source(source))
     try:
         ip, port = deps.original_dst(conn)
         peeked = await peek(conn)
@@ -168,8 +172,10 @@ async def _mitm(deps: FlowDeps, conn: socket.socket, v: Mitm, ip: IPv4Address, p
     await http1.serve_request(deps.plan, deps.log, deps.connect, reader, writer, (ip, port), v.host)
 
 
-async def serve(deps: FlowDeps, host: str, port: int) -> asyncio.AbstractServer:
-    """Accept on a plain TCP socket and hand each connection to serve_flow."""
+async def serve(deps: FlowDeps, host: str, port: int, *, attribute_peer: bool = False) -> asyncio.AbstractServer:
+    """Accept on a plain TCP socket and hand each connection to serve_flow. With `attribute_peer` the listener faces the
+    task proxies' network and every decision on a connection names the peer's address; otherwise the flow is the gate
+    namespace's own and the source is `local`."""
     loop = asyncio.get_running_loop()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -184,7 +190,12 @@ async def serve(deps: FlowDeps, host: str, port: int) -> asyncio.AbstractServer:
             except OSError:
                 await asyncio.sleep(0.1)
                 continue
-            asyncio.ensure_future(serve_flow(deps, conn))
+            try:
+                source = parse_source(conn.getpeername()[0]) if attribute_peer else LOCAL
+            except (OSError, ValueError):
+                conn.close()
+                continue
+            asyncio.ensure_future(serve_flow(deps, conn, source))
 
     return _Acceptor(listener, asyncio.ensure_future(accept_loop()))
 

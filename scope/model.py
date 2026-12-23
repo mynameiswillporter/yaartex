@@ -10,6 +10,9 @@ from typing import NewType
 Hostname = NewType("Hostname", str)
 Digest = NewType("Digest", str)
 EngagementId = NewType("EngagementId", str)
+Source = NewType("Source", str)
+
+LOCAL = Source("local")
 
 DEFAULT_HTTP_PORTS = frozenset({80, 443})
 
@@ -45,6 +48,16 @@ def parse_engagement_id(text: str) -> EngagementId:
     if not _ENGAGEMENT_ID.match(text):
         raise ValueError(f"engagement id must match [a-z0-9-]{{1,40}}: {text!r}")
     return EngagementId(text)
+
+
+def parse_source(text: str) -> Source:
+    """`local` for a flow the gate's own namespace originated, else the dotted IPv4 address of the task proxy that sent it."""
+    if text == LOCAL:
+        return LOCAL
+    try:
+        return Source(str(IPv4Address(text)))
+    except ValueError as exc:
+        raise ValueError(f"source must be `local` or an IPv4 address: {text!r}") from exc
 
 
 def escape_pointer(token: str) -> str:
@@ -105,6 +118,7 @@ class Decision:
     layer: Layer
     verdict: Verdict
     rule: RuleId
+    source: Source = LOCAL
 
     def fields(self) -> dict[str, str]:
         return {
@@ -113,6 +127,7 @@ class Decision:
             "layer": self.layer.value,
             "verdict": self.verdict.value,
             "rule": self.rule.render(),
+            "source": self.source,
         }
 
 

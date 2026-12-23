@@ -24,7 +24,7 @@ from proxy import dns, flow, http1, tls  # noqa: E402
 from proxy.decisions import DecisionLog  # noqa: E402
 from proxy.gate import PlanError, load_plan, parse_netlog_line  # noqa: E402
 from scope.compile import compile_plan  # noqa: E402
-from scope.model import ClientKind, Hostname  # noqa: E402
+from scope.model import ClientKind, Hostname, parse_source  # noqa: E402
 from scope.never import NEVER_NETS  # noqa: E402
 from tests.support import GOLDEN, PINS, concrete_manifest, example_plan  # noqa: E402
 
@@ -144,6 +144,15 @@ class HttpRelay(ProxyCase):
         self.assertEqual(self.client.verdicts(), [("allow", "/scope/app/0")])
         self.assertEqual(len(self.up.hits), 1)
         self.assertEqual(self.up.hits[0][2]["Connection"], "close")
+
+    async def test_a_local_listener_stamps_local_and_a_peer_attributed_one_stamps_the_peer(self):
+        await self.send(get("/api/users/9"))
+        attributed = await flow.serve(self.deps, "127.0.0.1", 0, attribute_peer=True)
+        try:
+            await raw(attributed.port, get("/api/users/9"))
+        finally:
+            attributed.close()
+        self.assertEqual([d["source"] for d in self.client.drafts], ["local", "127.0.0.1"])
 
     async def test_blocked_requests_never_reach_the_upstream(self):
         rows = [
@@ -573,6 +582,30 @@ class Dns(unittest.IsolatedAsyncioTestCase):
         resp, _ = await self.ask("app.acme.test", qtype=28)
         self.assertEqual((resp[3] & 0x0F, resp[6:8]), (0, b"\x00\x00"))
 
+    async def test_a_peer_attributed_listener_names_the_asking_proxy_over_udp_and_tcp(self):
+        client = RecordingClient()
+        log = DecisionLog(client, lambda _: None)
+        for attribute_peer, want in ((False, "local"), (True, "127.0.0.1")):
+            client.drafts.clear()
+            udp, tcp = await dns.serve(example_plan(), log, "127.0.0.1", 0, attribute_peer=attribute_peer)
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+
+            class P(asyncio.DatagramProtocol):
+                def datagram_received(self, data, addr):
+                    fut.set_result(data)
+
+            t, _ = await loop.create_datagram_endpoint(P, remote_addr=("127.0.0.1", udp.get_extra_info("sockname")[1]))
+            t.sendto(self.query("app.acme.test"))
+            await asyncio.wait_for(fut, 5)
+            reader, writer = await asyncio.open_connection("127.0.0.1", tcp.sockets[0].getsockname()[1])
+            wire = self.query("app.acme.test")
+            writer.write(len(wire).to_bytes(2, "big") + wire)
+            await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            t.close(); udp.close(); tcp.close()
+            self.assertEqual([d["source"] for d in client.drafts], [want, want])
+
     async def test_servfail_when_audit_is_down_and_garbage_is_dropped(self):
         resp, _ = await self.ask("app.acme.test", fail=True)
         self.assertEqual(resp[3] & 0x0F, 2)
@@ -594,16 +627,38 @@ class Dns(unittest.IsolatedAsyncioTestCase):
         t.close(); udp.close(); tcp.close()
 
 
+class AttributedLogs(unittest.IsolatedAsyncioTestCase):
+    async def test_three_failures_across_different_sources_halt_the_gate_once(self):
+        client, halts = RecordingClient(), []
+        client.fail = True
+        log = DecisionLog(client, halts.append)
+        decision = example_plan().dns_verdict(Hostname("app.acme.test"))
+        for source in ("10.201.5.7", "10.201.5.8", "local"):
+            with self.assertRaises(AuditUnavailable):
+                await log.for_source(parse_source(source)).record(decision)
+        self.assertEqual(len(halts), 1)
+
+
 class GateBits(unittest.TestCase):
     def test_netlog_line_becomes_a_network_decision(self):
         line = json.dumps({"oob.prefix": "S:block:builtin:default_drop", "ip.daddr": "198.51.100.7", "tcp.dport": 443, "ip.protocol": 6})
         d = parse_netlog_line(line)
         self.assertEqual(d.fields(), {"destination": "198.51.100.7:443/tcp", "target": "third_party", "layer": "network",
-                                      "verdict": "block", "rule": "builtin:default_drop"})
+                                      "verdict": "block", "rule": "builtin:default_drop", "source": "local"})
         allow = parse_netlog_line(json.dumps({"oob.prefix": "S:allow:/scope/network/allow/0", "ip.daddr": "203.0.113.9", "udp.dport": 53, "ip.protocol": 17}))
         self.assertEqual((allow.verdict.value, allow.target.value, allow.destination), ("allow", "target", "203.0.113.9:53/udp"))
         for junk in ("", "not json", '{"oob.prefix": "X:allow:r"}', '{"oob.prefix": "S:maybe:r", "ip.daddr": "1.1.1.1"}'):
             self.assertIsNone(parse_netlog_line(junk))
+
+    def test_a_forwarded_packet_is_attributed_to_its_source_and_a_local_one_is_not(self):
+        rec = {"ip.daddr": "198.51.100.7", "tcp.dport": 443, "ip.protocol": 6, "src_ip": "10.201.5.7"}
+        forwarded = parse_netlog_line(json.dumps({**rec, "oob.prefix": "F:block:builtin:default_drop"}))
+        local = parse_netlog_line(json.dumps({**rec, "oob.prefix": "S:block:builtin:default_drop"}))
+        self.assertEqual((forwarded.source, local.source), ("10.201.5.7", "local"))
+        for bad in ({"src_ip": "not-an-ip"}, {"src_ip": None}):
+            self.assertIsNone(parse_netlog_line(json.dumps({**rec, **bad, "oob.prefix": "F:block:builtin:default_drop"})))
+        no_source = {k: v for k, v in rec.items() if k != "src_ip"}
+        self.assertIsNone(parse_netlog_line(json.dumps({**no_source, "oob.prefix": "F:block:builtin:default_drop"})))
 
     def test_real_ulogd_records_become_network_decisions(self):
         """Records captured from ulogd 2.0.8 in the gate image, one per protocol and rule."""

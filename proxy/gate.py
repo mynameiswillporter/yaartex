@@ -23,7 +23,7 @@ from typing import Callable
 from audit.client import AuditUnavailable, EventClient
 from proxy import dns, flow, tls
 from proxy.decisions import DecisionLog
-from scope.model import Decision, Layer, RuleId, TargetClass, Verdict
+from scope.model import Decision, LOCAL, Layer, RuleId, TargetClass, Verdict, parse_source
 from scope.never import NEVER_NETS
 from scope.plan import PlanError, ScopePlan
 
@@ -54,9 +54,10 @@ def _first(rec: dict, *keys: str):
 
 
 def parse_netlog_line(line: str) -> Decision | None:
-    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Ulogd 2.0.8 as packaged by
-    Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport` forms are kept for builds
-    that use them, with the address as a string or an integer."""
+    """One ulogd2 JSON record from an nft `log group 7 prefix "<S|F>:<allow|block>:<rule>"` rule. `S` is the gate
+    namespace's own traffic and `F` a packet a task proxy sent across the egress network, whose `src_ip` is the source.
+    Ulogd 2.0.8 as packaged by Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport`
+    forms are kept for builds that use them, with the address as a string or an integer."""
     try:
         rec = json.loads(line)
         marker, verdict, rule = rec["oob.prefix"].strip().split(":", 2)
@@ -66,10 +67,11 @@ def parse_netlog_line(line: str) -> Decision | None:
         proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(proto_no, str(proto_no))
         port = rec.get("dest_port", rec.get("tcp.dport", rec.get("udp.dport", 0)))
         dest = f"{addr}:{port}/{proto}" if port else f"{addr}/{proto}"
-        if marker != "S":
+        if marker not in ("S", "F"):
             return None
+        source = LOCAL if marker == "S" else parse_source(str(_first(rec, "src_ip", "ip.saddr", "ip.saddr.str")))
         target = TargetClass.THIRD_PARTY if rule.startswith("builtin:") else TargetClass.TARGET
-        return Decision(dest, target, Layer.NETWORK, Verdict(verdict), RuleId(rule))
+        return Decision(dest, target, Layer.NETWORK, Verdict(verdict), RuleId(rule), source)
     except (KeyError, ValueError, TypeError, AttributeError):
         return None
 

@@ -29,7 +29,7 @@ EVENT_FIELDS: dict[str, tuple[str, ...]] = {
         "action_id", "template_id", "template_version", "consumed_fact_ids", "phase", "noise_cost",
     ),
     "action.result": ("action_id", "outcome", "produced_fact_ids", "evidence_ref", "status"),
-    "scope.decision": ("destination", "target", "layer", "verdict", "rule"),
+    "scope.decision": ("destination", "target", "layer", "verdict", "rule", "source"),
     "finding.recorded": (
         "finding_id", "finding_type", "severity", "class", "from_action_id", "evidence_ref",
     ),
