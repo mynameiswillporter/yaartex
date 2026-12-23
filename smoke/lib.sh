@@ -84,3 +84,12 @@ start_artex() {
   sleep 3
   [[ "$(compose ps -a artex --format '{{.State}}')" == running ]]
 }
+
+host_iptables() {
+  if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then
+    nsenter -t "$(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dockerd-rootless/child_pid")" -U -n --preserve-credentials iptables "$@"
+  else
+    iptables "$@"
+  fi
+}
+host_fence_holds() { host_iptables -S DOCKER-USER | grep -q -- "-i $1 .*-j DROP"; }
