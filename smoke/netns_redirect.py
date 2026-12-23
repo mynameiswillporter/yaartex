@@ -220,6 +220,7 @@ def inside(work: Path) -> int:
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 p.kill()
+        shutil.rmtree(work / "run", ignore_errors=True)  # owned by the namespace's subordinate uid; the host user cannot remove it
     return 1 if failures else 0
 
 
