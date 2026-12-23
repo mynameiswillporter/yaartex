@@ -126,6 +126,29 @@ class EmitterTests(unittest.TestCase):
         s.at(1, "run.start", "system", manifest_digest="m", image_digest="i")
         self.assertEqual(s.events()[0]["seq"], 1)
 
+    def test_envelope_keys_cannot_be_forged_through_fields(self):
+        s = Stream()
+        for forged in ({"seq": 999}, {"run_id": "x"}, {"event_id": "x"}, {"ts": "x"}):
+            with self.assertRaises(EventError):
+                s.em.emit("run.start", "system", manifest_digest="m", image_digest="i", **forged)
+        s.at(1, "run.start", "system", manifest_digest="m", image_digest="i")
+        self.assertEqual(s.events()[0]["seq"], 1)
+
+    def test_write_failure_does_not_consume_a_seq(self):
+        class FailOnce:
+            def __init__(self): self.n = 0
+            def write(self, _):
+                self.n += 1
+                if self.n == 2:
+                    raise OSError("sink down")
+            def flush(self): pass
+        em = Emitter(FailOnce(), "eng", run_id="00000000-0000-4000-8000-00000000000c")
+        self.assertEqual(em.emit("run.start", "system", manifest_digest="m", image_digest="i")["seq"], 1)
+        with self.assertRaises(OSError):
+            em.emit("run.end", "system", quiescence_reason="q", totals={})
+        # the failed write must not have burned seq 2
+        self.assertEqual(em.emit("run.end", "system", quiescence_reason="q", totals={})["seq"], 2)
+
     def test_reader_orders_by_run_then_seq_and_rejects_garbage(self):
         a, b = Stream("00000000-0000-4000-8000-00000000000a"), Stream("00000000-0000-4000-8000-00000000000b")
         for s in (a, b):

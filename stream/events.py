@@ -140,6 +140,12 @@ class Emitter:
             self._owns = False
 
     def emit(self, type: str, actor: str, **fields: object) -> dict:
+        # The envelope is stamped here and only here. A caller that smuggles an
+        # envelope key through fields could forge seq, run_id, or the timestamp,
+        # so reject it before anything is built.
+        forged = set(ENVELOPE) & fields.keys()
+        if forged:
+            raise EventError(f"envelope keys not allowed in fields: {sorted(forged)}")
         event = {
             "event_id": self._new_id(),
             "run_id": self.run_id,
@@ -151,9 +157,11 @@ class Emitter:
             **fields,
         }
         validate_event(event)
-        self._seq += 1
         self._fh.write(json.dumps(event, separators=(",", ":"), sort_keys=False) + "\n")
         self._fh.flush()
+        # Advance only after the write lands, so a failed write leaves no hole in
+        # the sequence: the next emit reuses this number rather than skipping it.
+        self._seq += 1
         return event
 
     def close(self) -> None:
