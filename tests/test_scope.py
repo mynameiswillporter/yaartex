@@ -491,3 +491,16 @@ class DecisionContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EngagementIdReservedPrefixes(unittest.TestCase):
+    def test_reserved_prefixes_are_refused(self):
+        from scope.model import parse_engagement_id
+        for bad in ("worker", "worker-1", "egress-net", "task-7", "taskfoo"):
+            with self.assertRaises(ValueError):
+                parse_engagement_id(bad)
+
+    def test_ordinary_ids_pass(self):
+        from scope.model import parse_engagement_id
+        for ok in ("acme-2026-12", "wk-1", "eng-task7"):  # 'task' only reserved as a prefix
+            self.assertEqual(str(parse_engagement_id(ok)), ok)

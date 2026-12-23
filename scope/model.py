@@ -44,9 +44,17 @@ def parse_digest(text: str) -> Digest:
     return Digest(text)
 
 
+_RESERVED_ENGAGEMENT_PREFIXES = ("worker", "egress", "task")
+
+
 def parse_engagement_id(text: str) -> EngagementId:
     if not _ENGAGEMENT_ID.match(text):
         raise ValueError(f"engagement id must match [a-z0-9-]{{1,40}}: {text!r}")
+    if text.startswith(_RESERVED_ENGAGEMENT_PREFIXES):
+        raise ValueError(
+            f"engagement id must not start with {_RESERVED_ENGAGEMENT_PREFIXES}: the runner force-removes "
+            f"containers named for those, which could reach our own: {text!r}"
+        )
     return EngagementId(text)
 
 
