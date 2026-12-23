@@ -81,7 +81,7 @@ services:
       - --socket
       - /run/audit/proxy/audit.sock
       - --rules-sha
-      - 5ea7298a4b06157050a1942f9b1d873f0d884ed96330c5c89f21a128f39230f4
+      - 02dfb4250c6ffa4f4055031882c5f55bb8a0ad4807c6f7db0445c294cdf38568
       - --egress-addr
       - 10.201.5.3
       interval: 5s

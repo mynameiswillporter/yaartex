@@ -135,12 +135,17 @@ class RouterRules(unittest.TestCase):
             f"ip saddr {self.egress} meta l4proto tcp redirect to :15001",
         ])
 
-    def test_nothing_is_forwarded_and_what_would_be_is_logged_with_its_source_marker(self):
+    def test_nothing_is_forwarded_and_the_rest_of_what_a_task_proxy_sends_is_logged_then_dropped_before_routing(self):
         forward = self.lines[self.lines.index("chain forward {"):]
         forward = forward[:forward.index("}")]
-        self.assertIn("policy drop", forward[1])
-        self.assertFalse(any(l.endswith("accept") for l in forward))
-        self.assertTrue(any('prefix "F:block:builtin:default_drop"' in l for l in forward))
+        self.assertEqual(forward, ["chain forward {", "type filter hook forward priority 0; policy drop;"])
+        pre = self.lines[self.lines.index("chain pre_filter {"):]
+        pre = pre[:pre.index("}")]
+        self.assertIn("hook prerouting priority -50", pre[1])
+        self.assertEqual(pre[2:4], [f"ip saddr {self.egress} meta l4proto tcp return", f"ip saddr {self.egress} udp dport {{ 53, 5353 }} return"])
+        self.assertIn('prefix "F:block:builtin:default_drop"', pre[4])
+        self.assertEqual(pre[5], f"ip saddr {self.egress} drop")
+        self.assertFalse(any(l.endswith(" accept") for l in pre[2:]))
 
     def test_the_egress_subnet_may_reach_only_the_two_listeners_after_redirect(self):
         inp = self.lines[self.lines.index("chain in {"):]

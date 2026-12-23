@@ -41,9 +41,16 @@ table inet artex {
         ip saddr 10.201.5.0/24 meta l4proto tcp redirect to :15001
     }
 
+    chain pre_filter {
+        type filter hook prerouting priority -50; policy accept;
+        ip saddr 10.201.5.0/24 meta l4proto tcp return
+        ip saddr 10.201.5.0/24 udp dport { 53, 5353 } return
+        ip saddr 10.201.5.0/24 ct state new limit rate 20/second burst 50 packets log group 7 prefix "F:block:builtin:default_drop"
+        ip saddr 10.201.5.0/24 drop
+    }
+
     chain forward {
         type filter hook forward priority 0; policy drop;
-        ip saddr 10.201.5.0/24 ct state new limit rate 20/second burst 50 packets log group 7 prefix "F:block:builtin:default_drop"
     }
 
     chain out {
