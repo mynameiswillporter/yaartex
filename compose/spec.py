@@ -275,7 +275,7 @@ def render_compose(
                 "image": gate_image,
                 "command": gate_cmd,
                 "cap_drop": ["ALL"],
-                "cap_add": ["NET_ADMIN", "SETUID", "SETGID"],
+                "cap_add": ["NET_ADMIN", "SETUID", "SETGID", "KILL"],
                 "security_opt": ["no-new-privileges:true"],
                 "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"},
                 "dns": ["127.0.0.1"],

@@ -29,6 +29,7 @@ services:
     - NET_ADMIN
     - SETUID
     - SETGID
+    - KILL
     security_opt:
     - no-new-privileges:true
     sysctls:
