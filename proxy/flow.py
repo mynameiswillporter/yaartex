@@ -14,7 +14,7 @@ from audit.client import AuditUnavailable
 from proxy import http1
 from proxy.decisions import DecisionLog
 from proxy.tls import MAX_PEEK, classify
-from scope.model import Decision, Hostname, Layer, Mitm, Refuse, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict
+from scope.model import PROXY_MARK, Decision, Hostname, Layer, Mitm, Refuse, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict
 from scope.never import containing
 from scope.plan import ScopePlan
 
@@ -42,13 +42,26 @@ def netfilter_original_dst(sock: socket.socket) -> tuple[IPv4Address, int]:
     return IPv4Address(addr), port
 
 
-def make_connect(upstream_tls: ssl.SSLContext, never: Sequence[IPv4Network] = ()) -> http1.Connect:
+def mark_socket(sock: socket.socket) -> None:
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, PROXY_MARK)
+
+
+def make_connect(upstream_tls: ssl.SSLContext, never: Sequence[IPv4Network] = (), *, mark: bool) -> http1.Connect:
     async def connect(ip, port, server_name, tls):
         if containing(ip, never) is not None:
             raise PermissionError(f"{ip} is on the never-list")
-        return await asyncio.open_connection(
-            str(ip), port, ssl=upstream_tls if tls else None, server_hostname=server_name if tls else None, limit=LIMIT
-        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if mark:
+                mark_socket(sock)
+            sock.setblocking(False)
+            await asyncio.get_running_loop().sock_connect(sock, (str(ip), port))
+            return await asyncio.open_connection(
+                sock=sock, ssl=upstream_tls if tls else None, server_hostname=server_name if tls else None, limit=LIMIT
+            )
+        except BaseException:
+            sock.close()
+            raise
     return connect
 
 

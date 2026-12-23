@@ -26,7 +26,7 @@ table inet artex {
 
     chain nat_out {
         type nat hook output priority -100; policy accept;
-        meta skuid 65500 return
+        meta mark 0x41525458 return
         udp dport 53 redirect to :5353
         tcp dport 53 redirect to :5353
         oifname "lo" return
@@ -36,7 +36,7 @@ table inet artex {
 
     chain out {
         type filter hook output priority 0; policy drop;
-        meta skuid 65500 ip daddr 127.0.0.0/8 ct state new log group 7 prefix "S:block:builtin:never_list" drop
+        meta mark 0x41525458 ip daddr 127.0.0.0/8 ct state new log group 7 prefix "S:block:builtin:never_list" drop
         oifname "lo" accept
         ip daddr 127.0.0.0/8 accept
         meta nfproto ipv6 drop
@@ -44,7 +44,7 @@ table inet artex {
         ip daddr @never4 log group 7 prefix "S:block:builtin:never_list" drop
         meta l4proto udp log group 7 prefix "S:block:builtin:udp_drop" drop
         ip daddr 203.0.113.50/32 log group 7 prefix "S:block:/scope/network/deny/0" drop
-        meta skuid 65500 ip daddr @allow4 accept
+        meta mark 0x41525458 ip daddr @allow4 accept
         ip daddr 198.51.100.20/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/cert-transparency/0" accept
         ip daddr 198.51.100.21/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/whois/0" accept
         ip daddr 198.51.100.22/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/dns/0" accept

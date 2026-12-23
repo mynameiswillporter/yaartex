@@ -10,7 +10,7 @@ from typing import Mapping
 import yaml
 
 from compose.image import FORCED_ENV, ImageProfile, ProfileInvalid, check_profile, render_env
-from scope.model import NEVER_LIST, RuleId, UDP_DROP
+from scope.model import NEVER_LIST, PROXY_MARK, RuleId, UDP_DROP
 from scope.never import NEVER_NETS, overlapping
 from scope.plan import ScopePlan
 
@@ -135,7 +135,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "",
         "    chain nat_out {",
         "        type nat hook output priority -100; policy accept;",
-        f"        meta skuid {PROXY_UID} return",
+        f"        meta mark {PROXY_MARK:#x} return",
         f"        udp dport 53 redirect to :{DNS_PORT}",
         f"        tcp dport 53 redirect to :{DNS_PORT}",
         '        oifname "lo" return',
@@ -145,7 +145,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "",
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
-        f'        meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
+        f'        meta mark {PROXY_MARK:#x} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         '        oifname "lo" accept',
         "        ip daddr 127.0.0.0/8 accept",
         "        meta nfproto ipv6 drop",
@@ -153,7 +153,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         f'        ip daddr @never4 log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         f'        meta l4proto udp log group {NFLOG_GROUP} prefix "{_prefix("block", UDP_DROP)}" drop',
         *deny_rules,
-        f"        meta skuid {PROXY_UID} ip daddr @allow4 accept",
+        f"        meta mark {PROXY_MARK:#x} ip daddr @allow4 accept",
         *allow_rules,
         f'        log group {NFLOG_GROUP} prefix "{_prefix("block", RuleId("builtin:default_drop"))}" drop',
         "    }",

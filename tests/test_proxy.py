@@ -122,7 +122,7 @@ class ProxyCase(unittest.IsolatedAsyncioTestCase):
         self.gaps = []
         log = DecisionLog(self.client, self.gaps.append)
         self.deps = flow.FlowDeps(
-            self.plan, log, lambda sock: (LOCAL, self.up.port), flow.make_connect(upstream_client_ctx), leaves
+            self.plan, log, lambda sock: (LOCAL, self.up.port), flow.make_connect(upstream_client_ctx, mark=False), leaves
         )
         self.acceptor = await flow.serve(self.deps, "127.0.0.1", 0)
 
@@ -286,7 +286,7 @@ class ChunkedTrailers(unittest.IsolatedAsyncioTestCase):
         await self.up.start()
         self.client = RecordingClient()
         deps = flow.FlowDeps(plan_for(self.up.port), DecisionLog(self.client, lambda w: None),
-                             lambda s: (LOCAL, self.up.port), flow.make_connect(tls.upstream_context()), {})
+                             lambda s: (LOCAL, self.up.port), flow.make_connect(tls.upstream_context(), mark=False), {})
         self.acceptor = await flow.serve(deps, "127.0.0.1", 0)
         self.addAsyncCleanup(self.close)
 
@@ -345,7 +345,7 @@ class WithTheRealWriter(unittest.IsolatedAsyncioTestCase):
         self.gaps = []
         plan = plan_for(self.up.port)
         deps = flow.FlowDeps(plan, DecisionLog(by["proxy"], self.gaps.append), lambda s: (LOCAL, self.up.port),
-                             flow.make_connect(tls.upstream_context()), {})
+                             flow.make_connect(tls.upstream_context(), mark=False), {})
         self.acceptor = await flow.serve(deps, "127.0.0.1", 0)
         self.addCleanup(self.acceptor.close)
         return by["supervisor"], tmp / "stream.jsonl"
@@ -478,11 +478,11 @@ class FlowVerdicts(ProxyCase):
         self.assertEqual(self.up.hits, [])
 
     async def test_the_dialer_itself_refuses_the_never_list(self):
-        connect = flow.make_connect(tls.upstream_context(), NEVER_NETS)
+        connect = flow.make_connect(tls.upstream_context(), NEVER_NETS, mark=False)
         for ip in ("127.0.0.1", "169.254.169.254"):
             with self.assertRaises(OSError):
                 await connect(IP(ip), self.up.port, None, False)
-        reader, writer = await flow.make_connect(tls.upstream_context(), ())(IP("127.0.0.1"), self.up.port, None, False)
+        reader, writer = await flow.make_connect(tls.upstream_context(), (), mark=False)(IP("127.0.0.1"), self.up.port, None, False)
         writer.close()
 
     async def test_garbage_on_a_governed_port_is_refused(self):

@@ -65,7 +65,7 @@ services:
       - --socket
       - /run/audit/proxy/audit.sock
       - --rules-sha
-      - 52bdd5bd6d0ce65a4110c4f68a3c5b94177ce90b4038e533ec38f466034e34da
+      - 0ecf93db6063033e8a1913317adf50916713cde9cc04ee497973394895b5fc0c
       interval: 5s
       timeout: 3s
       retries: 6

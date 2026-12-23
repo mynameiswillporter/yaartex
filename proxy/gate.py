@@ -1,8 +1,7 @@
 """Gate entrypoint. A root supervisor owns the nft ruleset; the proxy worker runs as an unprivileged uid.
 
 supervisor: load rules, start ulogd and the worker, then wait. Any of worker exit, SIGTERM/SIGUSR1 (the kill switch) or
-the time-box deadline replaces the ruleset with deny-all and exits. The worker holds no nft capability, so a bug in the
-proxy cannot widen egress, and a dead proxy cannot leave the allowlist open.
+the time-box deadline replaces the ruleset with deny-all and exits. A dead proxy cannot leave the allowlist open.
 """
 from __future__ import annotations
 
@@ -73,6 +72,11 @@ def parse_netlog_line(line: str) -> Decision | None:
         return None
 
 
+def worker_command(uid: int, *argv: str) -> list[str]:
+    return ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups",
+            "--inh-caps=-all,+net_admin", "--ambient-caps=-all,+net_admin", *argv]
+
+
 ULOGD_PLUGINS = ("ulogd_inppkt_NFLOG.so", "ulogd_raw2packet_BASE.so", "ulogd_filter_IP2STR.so", "ulogd_output_JSON.so")
 
 
@@ -111,7 +115,10 @@ async def run_worker(args: argparse.Namespace) -> None:
 
     decisions = DecisionLog(client, on_gap)
     leaves = tls.load_leaves(args.leaf_dir, sorted(plan.app)) if args.leaf_dir else {}
-    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never), leaves)
+    with socket.socket() as probe:
+        flow.mark_socket(probe)
+    connect = flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never, mark=True)
+    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, connect, leaves)
     acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
     await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
     await client.ping()
@@ -127,12 +134,11 @@ def supervise(args: argparse.Namespace) -> int:
     ulogd_conf = READY.parent / "ulogd.conf"
     ulogd_conf.write_text(ulogd_config(args.ulogd_conf.read_text()))
     ulogd = subprocess.Popen(["ulogd", "-c", str(ulogd_conf)])
-    worker = subprocess.Popen(
-        [sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
-         "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
-         *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else [])],
-        user=args.proxy_uid, group=args.proxy_uid,
-    )
+    worker = subprocess.Popen(worker_command(
+        args.proxy_uid, sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
+        "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
+        *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else []),
+    ))
     READY.write_text(hashlib.sha256(rules.encode()).hexdigest())
     stop = []
     for sig in (signal.SIGTERM, signal.SIGUSR1, signal.SIGINT):

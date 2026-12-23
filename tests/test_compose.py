@@ -21,7 +21,7 @@ from compose.effects import ServiceStatus  # noqa: E402
 from compose.image import ProfileMissing  # noqa: E402
 from compose.lifecycle import HostConfig, ProvisionError  # noqa: E402
 from compose.spec import PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
-from scope.model import Hostname  # noqa: E402
+from scope.model import PROXY_MARK, Hostname  # noqa: E402
 from stream.events import read_events  # noqa: E402
 from tests.support import GOLDEN, IMAGE, LLM_URL, PINS, ROOT, concrete_manifest, example_plan, make_profile  # noqa: E402
 
@@ -95,7 +95,7 @@ class RenderedFiles(unittest.TestCase):
                     {"ARTEX_LANDLOCK": "off"}, {"HTTPS_PROXY": "http://evil"}, {"ARTEX_LLM_API_KEY": "inline"}],
             "secret_env": [{"ARTEX_SANDBOX": "off"}, {"ARTEX_TURBO": "on"}, {"LD_PRELOAD": "/x"}],
             "ca_env": [("ARTEX_SANDBOX",), ("LD_PRELOAD",)],
-            "cap_add": [("NET_ADMIN",), ("SYS_ADMIN",), ("SETUID", "SYS_PTRACE")],
+            "cap_add": [("NET_ADMIN",), ("NET_RAW",), ("SYS_ADMIN",), ("SETUID", "SYS_PTRACE")],
         }
         for field, values in bad.items():
             for value in values:
@@ -166,20 +166,26 @@ class NftNeverListAndUdp(unittest.TestCase):
 
     def test_never_list_and_udp_drop_come_before_every_allow(self):
         first_allow = self.at("ct state new log group 7 prefix \"S:allow:")
-        proxy_allow = self.at(f"meta skuid {PROXY_UID} ip daddr @allow4 accept")
+        proxy_allow = self.at(f"meta mark {PROXY_MARK:#x} ip daddr @allow4 accept")
         for fragment in ("ip daddr @never4", "meta l4proto udp"):
             self.assertLess(self.at(fragment), min(first_allow, proxy_allow), fragment)
         self.assertIn("drop", self.lines[self.at("ip daddr @never4")])
         self.assertIn("builtin:never_list", self.lines[self.at("ip daddr @never4")])
         self.assertIn("builtin:udp_drop", self.lines[self.at("meta l4proto udp")])
 
+    def test_the_proxy_exemption_is_the_mark_and_no_rule_trusts_a_uid(self):
+        text = "\n".join(self.lines)
+        self.assertNotIn("skuid", text)
+        self.assertEqual(text.count(f"meta mark {PROXY_MARK:#x}"), 3)
+        self.assertIn(f"meta mark {PROXY_MARK:#x} return", self.lines[self.at("chain nat_out") + 2:])
+
     def test_the_never_set_holds_the_list_and_the_gateway(self):
         elements = next(l for l in self.lines if l.startswith("elements") and "169.254.0.0/16" in l)
         for net in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "10.200.1.1"):
             self.assertIn(net, elements)
 
-    def test_the_proxy_uid_cannot_open_new_loopback_connections_but_replies_pass(self):
-        drop = self.at(f"meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new")
+    def test_marked_proxy_flows_cannot_open_new_loopback_connections_but_replies_pass(self):
+        drop = self.at(f"meta mark {PROXY_MARK:#x} ip daddr 127.0.0.0/8 ct state new")
         self.assertLess(drop, self.at('oifname "lo" accept'))
 
     def test_a_plan_without_the_never_list_or_allowing_the_gateway_is_not_rendered(self):
