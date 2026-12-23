@@ -1,11 +1,3 @@
-"""The engagement's three Docker networks and who holds which address on them. Pure: every address derives from the
-engagement id, so a rerun renders the same bytes.
-
-wan      the gate's way to the world. Docker NATs it through the host. The gate's default route leaves here.
-egress   the network ARTEX's runner puts every task's egress proxy on (`ARTEX_EGRESS_NET`). The gate is its router: it
-         claims the network's gateway address and takes in everything the proxies send.
-runner   an internal network of the gate (the panel's namespace) and the runner. The panel reaches the runner here.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +27,6 @@ class Topology:
 
     @property
     def reserved(self) -> tuple[IPv4Network, ...]:
-        """Subnets no scope entry may reach: the gate's own legs and the runner's."""
         return (self.wan, self.egress, self.runner_net)
 
     @property
@@ -43,8 +34,8 @@ class Topology:
         return f"http://{self.runner}:{RUNNER_PORT}"
 
     def runner_env(self) -> dict[str, str]:
-        """What stock ARTEX's runner reads to use this topology. An empty capture upstream keeps traffic capture off, which
-        would otherwise need the panel on a capture network of its own."""
+        """An empty capture upstream keeps traffic capture off, which would otherwise need the panel on a capture network
+        of its own."""
         return {
             "ARTEX_EGRESS_NET": self.egress_name,
             "ARTEX_TASK_NET_PREFIX": self.task_net_prefix,
@@ -54,16 +45,13 @@ class Topology:
 
     @property
     def fence_rule(self) -> tuple[str, ...]:
-        """The host rule that stops anything entering the host's forwarding path from the egress bridge. Task proxies
-        hold no capabilities, so this only matters for one that gained NET_ADMIN and could then route around the gate
-        through the host. Traffic to the gate is bridged, not forwarded, so it never meets this rule."""
-        return ("DOCKER-USER", "-i", self.bridge, "-m", "comment", "--comment", f"artex-{self.engagement_id}", "-j", "DROP")
+        """`! -o` spares frames bridged within the egress network, which pass FORWARD on a host with br_netfilter loaded."""
+        return ("DOCKER-USER", "-i", self.bridge, "!", "-o", self.bridge, "-m", "comment", "--comment", f"artex-{self.engagement_id}", "-j", "DROP")
 
     def egress_network(self) -> dict:
         """Pre-created by compose, so the runner finds it and reuses it as it is (sandbox/docker.go ensureNetwork returns
         at once for an existing network that is not internal, whatever its labels and options). Not internal: an
-        internal network gives the proxy no default route. inhibit_ipv4 keeps the host off the bridge, so the gate's
-        claimed gateway address is the only router there."""
+        internal network gives the proxy no default route."""
         return {
             "name": self.egress_name,
             "driver": "bridge",
@@ -80,8 +68,6 @@ class Topology:
 
 
 def topology_for(engagement_id: str) -> Topology:
-    """A /24 per network from 10.200/16, 10.201/16 and 10.202/16, picked by a different byte of the id's digest each, so
-    two engagements on one host collide on a network only when Docker refuses the overlap by name."""
     digest = hashlib.sha256(engagement_id.encode()).digest()
     wan = IPv4Network(f"10.200.{digest[0]}.0/24")
     egress = IPv4Network(f"10.201.{digest[1]}.0/24")

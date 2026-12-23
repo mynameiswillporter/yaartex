@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# The gate is the router of the network ARTEX's runner puts task proxies on. A stand-in proxy on that network, an
-# unmodified netshoot container with nothing of ARTEX in it, reaches the target only through the gate: its TCP is scoped
-# and audited under its own address, and its DNS, UDP and ICMP are held. killswitch.sh shows it cut off once the gate halts.
-# Run after bringup.sh and with the lab attached (smoke/lab/lab.sh attach).
-#   ENGAGEMENT=lab-bringup TOOL_IMAGE=nicolaka/netshoot@sha256:... APP_HOST=app.lab.test BLOCKED_IP=198.51.100.7 smoke/egress-topology.sh
 source "$(dirname "$0")/lib.sh"
 need ENGAGEMENT TOOL_IMAGE APP_HOST BLOCKED_IP
 open_run

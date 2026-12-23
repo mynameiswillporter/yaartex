@@ -65,7 +65,6 @@ async def answer(plan: ScopePlan, log: DecisionLog, packet: bytes) -> bytes | No
 
 
 def _source(addr, attribute_peer: bool) -> Source | None:
-    """The peer's address when the listener faces the task proxies, else `local`. None for a peer that is not IPv4."""
     if not attribute_peer:
         return LOCAL
     try:

@@ -67,8 +67,7 @@ class Docker:
             return data.read()
 
     def runner_made(self, egress_net: str, task_net_prefix: str) -> tuple[list[str], list[str]]:
-        """Containers and networks ARTEX's runner made for this engagement: whatever is on its egress network or on a
-        task network under its prefix. The runner makes them outside compose, so compose cannot remove them."""
+        """The runner makes them outside compose, so compose cannot remove them."""
         nets = self._docker("network", "ls", "--format", "{{.Name}}", check=False).stdout.decode().split()
         mine = [n for n in nets if n.startswith(task_net_prefix)]
         containers: dict[str, None] = {}
@@ -85,8 +84,7 @@ class Docker:
             self._docker("network", "rm", net, check=False)
 
     def force_remove(self, path: Path, image: str) -> None:
-        """Remove a tree whose files belong to another uid (a task's workspace, chowned by the runner to its worker), by
-        a container that owns them."""
+        """A task's workspace, chowned by the runner to its worker."""
         self._docker("run", "--rm", "--network", "none", "-v", f"{path.parent}:/parent", "--entrypoint", "rm", image, "-rf", f"/parent/{path.name}")
 
     def up(self, compose_file: Path, services: list[str]) -> None:
@@ -119,8 +117,8 @@ class Docker:
 
 
 class HostFence:
-    """The host-side DOCKER-USER rule on the egress bridge. Rootless Docker keeps its iptables in the daemon's own
-    network namespace, so the rule goes in through nsenter; a rootful daemon's are the host's."""
+    """Rootless Docker keeps its iptables in the daemon's own network namespace, so the rule goes in through nsenter; a
+    rootful daemon's are the host's."""
 
     def __init__(self, runner=subprocess.run, enter: tuple[str, ...] = ()) -> None:
         self._run = runner

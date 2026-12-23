@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # The host-side DOCKER-USER rule closes the one leak the gate cannot: a task proxy that gained NET_ADMIN addresses its
 # frames to the egress bridge's own MAC, so the daemon host's stack forwards them past the gate. Whether it does depends
-# on the host's rp_filter, so the control sets it to 0 and counts the packets that survive DOCKER-USER: with the fence none
-# do, and without it the hostile frames are forwarded. Nothing needs to answer, so the target is a TEST-NET address.
-# Run after bringup.sh.
-#   ENGAGEMENT=lab-bringup TOOL_IMAGE=... smoke/host-fence.sh
+# on the host's rp_filter.
 source "$(dirname "$0")/lib.sh"
 need ENGAGEMENT TOOL_IMAGE
 nowhere=192.0.2.1
 egress="$(docker network ls --filter "label=artex-v1.engagement=$ENGAGEMENT" --filter label=artex-v1.role=egress-net --format '{{.Name}}')"
 bridge="$(docker network inspect "$egress" --format '{{index .Options "com.docker.network.bridge.name"}}')"
-rule=(DOCKER-USER -i "$bridge" -m comment --comment "artex-$ENGAGEMENT" -j DROP)
+rule=(DOCKER-USER -i "$bridge" ! -o "$bridge" -m comment --comment "artex-$ENGAGEMENT" -j DROP)
 counter=(FORWARD -i "$bridge" -m comment --comment "artex-$ENGAGEMENT-count")
 daemon_ns() {
   if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then

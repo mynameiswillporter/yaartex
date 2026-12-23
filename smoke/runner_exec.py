@@ -1,8 +1,3 @@
-"""Runs one command in a task's worker the way the panel does: POST /v1/tasks/{id}/exec to the runner with the panel's
-bearer token. Fed to `python3 -` inside the panel container, so the request comes from the panel's namespace.
-
-    python3 - TASK_ID APP_HOST CIDR -- argv... < runner_exec.py
-"""
 import json
 import os
 import sys

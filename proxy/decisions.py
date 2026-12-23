@@ -12,8 +12,6 @@ CONSECUTIVE_FAILURES_BEFORE_HALT = 3
 
 
 class _Failures:
-    """The consecutive-failure count every attributed view of one log shares, so three bad submits halt the gate whichever
-    task's flow they came from."""
     count = 0
 
 
@@ -27,7 +25,6 @@ class DecisionLog:
         self._failures = _failures or _Failures()
 
     def for_source(self, source: Source) -> "DecisionLog":
-        """The same log, stamping `source` on every plan decision it records."""
         return DecisionLog(self._client, self._on_gap, source, self._failures)
 
     async def record(self, d: Decision) -> Stamped:

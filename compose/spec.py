@@ -101,7 +101,6 @@ class StackSpec:
 
 
 def _prefix(verdict: str, rule: RuleId, origin: str = "S") -> str:
-    """`S` marks the gate namespace's own traffic and `F` a packet a task proxy sent across the egress network."""
     text = f"{origin}:{verdict}:{rule.render()}"
     if len(text.encode()) > MAX_LOG_PREFIX:
         raise RenderError(f"rule id too long for an nflog prefix ({MAX_LOG_PREFIX} bytes): {rule.render()}")
@@ -120,11 +119,9 @@ def render_nft(plan: ScopePlan, console_port: int, topo: Topology) -> str:
     """The `out` chain accepts `ip daddr 127.0.0.0/8` as well as `oifname "lo"`: a packet that nat_out redirected still
     reports its original output interface to the filter hook, so only its rewritten destination shows it is local.
 
-    The gate is also the egress network's router, and routes nothing. `nat_pre` redirects every TCP flow a task proxy
-    sends to the scope proxy and every port-53 flow to the pinned resolver, whatever they were addressed to. With
-    ip_forward at 0 the kernel drops any other packet before the forward hook, so `pre_filter` logs and drops them
-    first, where the audit stream can see them, and `forward` stays an empty drop beneath it. Rules match the egress
-    subnet, not an interface name, because Docker swaps interface names across restarts."""
+    With ip_forward at 0 the kernel drops any other packet before the forward hook, so `pre_filter` logs and drops them
+    first, where the audit stream can see them. Rules match the egress subnet, not an interface name, because Docker
+    swaps interface names across restarts."""
     mgmt_gateway = str(topo.wan_gateway)
     gateway = IPv4Network(f"{mgmt_gateway}/32")
     egress, runner = topo.egress, topo.runner

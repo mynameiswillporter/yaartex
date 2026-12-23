@@ -58,7 +58,7 @@ class TopologyShape(unittest.TestCase):
     def test_the_host_fence_drops_what_enters_forwarding_from_the_egress_bridge_only(self):
         rule = TOPO.fence_rule
         self.assertEqual((rule[0], rule[1], rule[2], rule[-2:]), ("DOCKER-USER", "-i", TOPO.bridge, ("-j", "DROP")))
-        self.assertNotIn("-o", rule)
+        self.assertEqual(rule[3:6], ("!", "-o", TOPO.bridge))
 
 
 class RenderedWiring(unittest.TestCase):

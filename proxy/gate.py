@@ -54,9 +54,7 @@ def _first(rec: dict, *keys: str):
 
 
 def parse_netlog_line(line: str) -> Decision | None:
-    """One ulogd2 JSON record from an nft `log group 7 prefix "<S|F>:<allow|block>:<rule>"` rule. `S` is the gate
-    namespace's own traffic and `F` a packet a task proxy sent across the egress network, whose `src_ip` is the source.
-    Ulogd 2.0.8 as packaged by Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport`
+    """Ulogd 2.0.8 as packaged by Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport`
     forms are kept for builds that use them, with the address as a string or an integer."""
     try:
         rec = json.loads(line)

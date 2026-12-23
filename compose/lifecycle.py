@@ -49,7 +49,8 @@ class HostConfig:
     def from_env(cls, env: Mapping[str, str] = os.environ, **overrides) -> "HostConfig":
         home = Path(overrides.pop("home", None) or env.get("ARTEX_HOME") or Path.home() / ".artex")
         extra = tuple(Path(p) for p in env.get("ARTEX_PROFILES", "").split(":") if p)
-        sock = env.get("DOCKER_HOST", "").removeprefix("unix://") if env.get("DOCKER_HOST", "").startswith("unix://") else None
+        docker_host = env.get("DOCKER_HOST", "")
+        sock = docker_host.removeprefix("unix://") if docker_host.startswith("unix://") else None
         return cls(
             home=home, profile_dirs=(*extra, home / "profiles", image_mod.PROFILE_DIR),
             **({"docker_sock": Path(sock)} if sock else {}), **overrides,

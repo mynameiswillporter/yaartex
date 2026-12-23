@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# The capstone: stock ARTEX in required mode, with its own runner, workers and per-task egress proxies, has a task whose
-# egress traverses the gate. The task is created through the panel's API. Its commands run through the runner exactly as
-# the panel sends them (smoke/runner_exec.py), since no model is driving an agent loop here. Run after artex-live.sh.
-#   ENGAGEMENT=lab-bringup TOOL_IMAGE=... APP_HOST=app.lab.test BLOCKED_IP=198.51.100.7 smoke/task-egress.sh
 source "$(dirname "$0")/lib.sh"
 need ENGAGEMENT APP_HOST BLOCKED_IP
 open_run

@@ -173,9 +173,6 @@ async def _mitm(deps: FlowDeps, conn: socket.socket, v: Mitm, ip: IPv4Address, p
 
 
 async def serve(deps: FlowDeps, host: str, port: int, *, attribute_peer: bool = False) -> asyncio.AbstractServer:
-    """Accept on a plain TCP socket and hand each connection to serve_flow. With `attribute_peer` the listener faces the
-    task proxies' network and every decision on a connection names the peer's address; otherwise the flow is the gate
-    namespace's own and the source is `local`."""
     loop = asyncio.get_running_loop()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

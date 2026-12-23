@@ -51,7 +51,6 @@ def parse_engagement_id(text: str) -> EngagementId:
 
 
 def parse_source(text: str) -> Source:
-    """`local` for a flow the gate's own namespace originated, else the dotted IPv4 address of the task proxy that sent it."""
     if text == LOCAL:
         return LOCAL
     try:

@@ -56,8 +56,7 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
 
 
 def write_env_files(directory: Path, profile: ImageProfile, values: Mapping[str, str]) -> None:
-    """ARTEX is given the app role's password only. The superuser's lives in postgres.env and nowhere ARTEX can read. The
-    panel and the runner share one bearer token, and neither file holds anything else of the other's."""
+    """ARTEX is given the app role's password only. The superuser's lives in postgres.env and nowhere ARTEX can read."""
     visible = {k: v for k, v in values.items() if k != ADMIN_SECRET}
     artex = {
         **{k: v.format_map({**visible, "db_user": APP_ROLE}) for k, v in profile.secret_env.items()},
