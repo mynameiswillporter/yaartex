@@ -64,7 +64,7 @@ Import direction is tested: `scope` imports nothing but `manifest`, `proxy` and 
 | CA trust against the real ARTEX image | `smoke/ca-trust.sh` (curl, Python), then ARTEX's own Go client and `httpx` by hand. Chromium does not trust it |
 | The real image booting under containment, its migrations as `artex_app`, its task API | by hand on that host, see the open items below |
 
-Network-layer decisions are logged after the fact, from nflog through ulogd. That is the one place log-before-act cannot hold, since the packet is already on the wire when the log line arrives. A failed submit there halts the gate. Ulogd 2.0.8 in the gate image names its fields `dest_ip` and `dest_port`, and the parser reads those. `tests/golden/ulogd-2.0.8-records.jsonl` holds records captured from it. The writer accepts decisions only inside an open run, so the gate also halts on the first DNS query or packet sent before `artex run` opens one. The smoke gates open a run first.
+Network-layer decisions are logged after the fact, from nflog through ulogd. That is the one place log-before-act cannot hold, since the packet is already on the wire when the log line arrives. A failed submit there halts the gate, and so do three ulogd records the parser cannot read, so a renamed field cannot blind the stream. Ulogd 2.0.8 in the gate image names its fields `dest_ip` and `dest_port`, and the parser reads those. `tests/golden/ulogd-2.0.8-records.jsonl` holds records captured from it, block and allow. The writer accepts decisions only inside an open run, so the gate also halts on the first DNS query or packet sent before `artex run` opens one. The smoke gates open a run first.
 
 ## Risks and open items
 

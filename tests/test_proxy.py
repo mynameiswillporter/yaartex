@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import json
 import ssl
 import sys
@@ -610,7 +612,43 @@ class GateBits(unittest.TestCase):
         self.assertEqual(got, [
             ("198.51.100.7:80/tcp", "builtin:default_drop"), ("198.51.100.10:9999/udp", "builtin:udp_drop"),
             ("198.51.100.7/icmp", "builtin:default_drop"), ("169.254.169.254:80/tcp", "builtin:never_list"),
+            ("198.51.100.10:8080/tcp", "/scope/app/0"),
         ])
+        allow = parse_netlog_line(lines[-1])
+        self.assertEqual((allow.verdict.value, allow.target.value, allow.layer.value), ("allow", "target", "network"))
+
+    def test_a_renamed_ulogd_field_halts_the_gate_instead_of_dropping_decisions(self):
+        from proxy.gate import tail
+        renamed = json.loads((GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()[0])
+        renamed["destination_ip"] = renamed.pop("dest_ip")
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "netlog.jsonl"
+                path.write_text("")
+                halts: list[str] = []
+                client = RecordingClient()
+                task = asyncio.ensure_future(tail(path, DecisionLog(client, halts.append), halts.append, max_unparsed=3))
+                await asyncio.sleep(0.1)
+                with open(path, "a") as fh:
+                    fh.write((GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()[0] + "\n")
+                    for _ in range(2):
+                        fh.write(json.dumps(renamed) + "\n")
+                    fh.flush()
+                    await asyncio.sleep(0.3)
+                    self.assertEqual(halts, [])
+                    fh.write(json.dumps(renamed) + "\n")
+                    fh.flush()
+                    await asyncio.sleep(0.3)
+                task.cancel()
+                return halts, client.drafts
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            halts, drafts = asyncio.run(scenario())
+        self.assertEqual(err.getvalue().count("unreadable ulogd record"), 3)
+        self.assertEqual(len(halts), 1)
+        self.assertIn("3 ulogd records", halts[0])
+        self.assertEqual([d["rule"] for d in drafts], ["builtin:default_drop"])
 
     def test_netlog_accepts_integer_addresses_and_string_forms(self):
         for key, value in (("ip.daddr", 3325256711), ("ip.daddr.str", "198.51.100.7")):

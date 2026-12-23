@@ -18,6 +18,7 @@ import sys
 import time
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Callable
 
 from audit.client import AuditUnavailable, EventClient
 from proxy import dns, flow, tls
@@ -32,6 +33,7 @@ READY = Path("/run/gate/ready")
 NETLOG = Path("/run/gate/netlog.jsonl")
 PROXY_PORT = 15001
 DNS_PORT = 5353
+MAX_UNPARSED_RECORDS = 3
 
 
 def load_plan(path: Path, expected_digest: str) -> ScopePlan:
@@ -90,7 +92,8 @@ def ulogd_config(body: str, search_roots: tuple[Path, ...] = (Path("/usr/lib"),)
     raise FileNotFoundError("ulogd's JSON output plugin is not installed in this image")
 
 
-async def tail(path: Path, log_: DecisionLog) -> None:
+async def tail(path: Path, log_: DecisionLog, on_gap: Callable[[str], None], max_unparsed: int = MAX_UNPARSED_RECORDS) -> None:
+    unparsed = 0
     while not path.exists():
         await asyncio.sleep(0.2)
     with open(path, encoding="utf-8") as fh:
@@ -101,8 +104,13 @@ async def tail(path: Path, log_: DecisionLog) -> None:
                 await asyncio.sleep(0.05)
                 continue
             decision = parse_netlog_line(line)
-            if decision is not None:
-                await log_.record_after_the_fact(decision)
+            if decision is None:
+                unparsed += 1
+                print(f"gate: unreadable ulogd record {unparsed} of {max_unparsed}: {line.strip()[:300]}", file=sys.stderr, flush=True)
+                if unparsed >= max_unparsed:
+                    on_gap(f"{unparsed} ulogd records this parser cannot read, so network decisions are missing from the audit stream")
+                continue
+            await log_.record_after_the_fact(decision)
 
 
 async def run_worker(args: argparse.Namespace) -> None:
@@ -122,7 +130,7 @@ async def run_worker(args: argparse.Namespace) -> None:
     acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
     await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
     await client.ping()
-    await asyncio.gather(tail(NETLOG, decisions), acceptor.task)
+    await asyncio.gather(tail(NETLOG, decisions, on_gap), acceptor.task)
 
 
 def supervise(args: argparse.Namespace) -> int:
