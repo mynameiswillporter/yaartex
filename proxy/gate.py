@@ -157,6 +157,9 @@ def supervise(args: argparse.Namespace) -> int:
         if stop:
             why = f"operator signal {stop[0]}"
             break
+        if ulogd.poll() is not None:
+            why = "ulogd exited, so network decisions would leave the audit stream"
+            break
         if time.time() >= deadline:
             why = "time box ended"
             break
