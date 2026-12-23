@@ -2,6 +2,8 @@
 
 Runs stock, audited ARTEX against one engagement, held to the engagement manifest. A gate container forces every packet ARTEX sends through an egress allowlist and a scope proxy, and every egress decision becomes a `scope.decision` event in an append-only audit stream.
 
+The ARTEX image is a pinned, self-built fork that was audited for backdoors before adoption. The record, the pinned commit, and the residual risks this containment layer is responsible for are in [docs/UPSTREAM-AUDIT.md](docs/UPSTREAM-AUDIT.md).
+
 ## Host prerequisites
 
 - Docker Engine with the compose plugin.
