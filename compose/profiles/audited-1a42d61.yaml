@@ -1,0 +1,16 @@
+# ARTEX 1a42d61, self-built and audited (docs/UPSTREAM-AUDIT.md). Facts read from the image and from a boot under containment.
+digests:
+  - sha256:23a5b389fc8165141554bdd9b5d4c749cf0ce87f0c41d3c1584ea15d72dc255b
+uid: 0                           # the server must start as root: its startup isolation self-test fails closed unless it can drop agent processes to uid 10001
+cap_add: [CHOWN, FOWNER, SETGID, SETUID]   # the least set that lets it prepare /app/data/exec-home and drop to 10001; NET_ADMIN and NET_RAW stay dropped
+trust_bundles:
+  - /etc/ssl/certs/ca-certificates.crt
+ca_env: [SSL_CERT_FILE, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, NODE_EXTRA_CA_CERTS]
+env: {}
+secret_env:
+  ARTEX_PG_DSN: "postgres://{db_user}:{db_password}@127.0.0.1:5432/artex"
+generated_secrets: [db_password]
+supplied_secrets: []
+console_port: 8787
+postgres_image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325   # postgres:17-alpine
+postgres_app_password_secret: db_password

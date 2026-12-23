@@ -13,7 +13,7 @@ check "audit writer is healthy" test "$(compose ps audit-writer --format '{{.Hea
 check "ARTEX is created but not started" test "$(compose ps -a artex --format '{{.State}}')" = created
 check "the loaded ruleset has the redirect and default drop" \
   bash -c "docker exec $(compose ps -q gate) nft list table inet artex | grep -q 'redirect to :15001' && docker exec $(compose ps -q gate) nft list table inet artex | grep -q 'builtin:default_drop'"
-check "ARTEX holds no capabilities" \
-  bash -c "docker inspect $(compose ps -aq artex) --format '{{.HostConfig.CapDrop}}' | grep -q ALL"
+check "ARTEX drops every capability and is not given NET_ADMIN or NET_RAW back" \
+  bash -c "caps=\$(docker inspect $(compose ps -aq artex) --format '{{.HostConfig.CapDrop}} {{.HostConfig.CapAdd}}') && grep -q ALL <<<\"\$caps\" && ! grep -qE 'NET_ADMIN|NET_RAW' <<<\"\$caps\""
 check "rerun is a no-op" bash -c "'$ARTEX' provision '$MANIFEST' ${repo[*]:-} --secret llm_api_key=@$LLM_KEY_FILE | grep -q 'no change'"
 finish

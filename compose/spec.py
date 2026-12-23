@@ -265,8 +265,8 @@ def render_compose(
         gate_mounts.append(_bind(upstream_ca, UPSTREAM_CA_IN_GATE))
         gate_cmd += ["--upstream-ca", str(UPSTREAM_CA_IN_GATE)]
     artex_caps: dict = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
-    if profile.needs_net_raw:
-        artex_caps["cap_add"] = ["NET_RAW"]
+    if profile.cap_add:
+        artex_caps["cap_add"] = sorted(profile.cap_add)
     ca_target = profile.trust_bundles[0]
     return {
         "name": f"artex-{engagement_id}",

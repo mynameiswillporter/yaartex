@@ -74,6 +74,11 @@ class RenderedFiles(unittest.TestCase):
         self.assertEqual(self.artex(uid=4242)["user"], "4242:4242")
         self.assertNotEqual(self.artex()["user"].split(":")[0], str(PROXY_UID))
 
+    def test_artex_keeps_only_the_capabilities_its_profile_adds_back(self):
+        self.assertEqual(self.artex()["cap_drop"], ["ALL"])
+        self.assertNotIn("cap_add", self.artex())
+        self.assertEqual(self.artex(cap_add=("SETUID", "CHOWN"))["cap_add"], ["CHOWN", "SETUID"])
+
     def test_the_sandbox_is_required_and_turbo_is_off_whatever_the_profile_says(self):
         env = self.artex()["environment"]
         self.assertEqual((env["ARTEX_SANDBOX"], env["ARTEX_TURBO"]), ("required", "off"))
@@ -90,6 +95,7 @@ class RenderedFiles(unittest.TestCase):
                     {"ARTEX_LANDLOCK": "off"}, {"HTTPS_PROXY": "http://evil"}, {"ARTEX_LLM_API_KEY": "inline"}],
             "secret_env": [{"ARTEX_SANDBOX": "off"}, {"ARTEX_TURBO": "on"}, {"LD_PRELOAD": "/x"}],
             "ca_env": [("ARTEX_SANDBOX",), ("LD_PRELOAD",)],
+            "cap_add": [("NET_ADMIN",), ("SYS_ADMIN",), ("SETUID", "SYS_PTRACE")],
         }
         for field, values in bad.items():
             for value in values:

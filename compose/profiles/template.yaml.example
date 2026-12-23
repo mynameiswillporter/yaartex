@@ -15,6 +15,6 @@ secret_env:                      # written to a 0600 env file; {secret_name} and
 generated_secrets: [db_password] # created per engagement, never defaulted
 supplied_secrets: [llm_api_key]  # the operator provides these: --secret llm_api_key=@/path
 console_port: 8081
-needs_net_raw: false
+cap_add: []                      # capabilities the image needs back after `cap_drop: ALL`; only those on the allowlist in compose/image.py
 postgres_image: postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000
 postgres_app_password_secret: db_password   # the non-superuser role's password; the superuser's is generated and never reaches ARTEX
