@@ -83,7 +83,6 @@ def compile_plan(
         deny_nets += [
             (IPv4Network(f"{ip}/32"), rule) for ip in sorted(pins.get(host, ())) if ip not in app_ips
         ]
-    deny_nets = tuple(deny_nets)
 
     cidrs = [net for net, _, _ in allow_nets]
     app = {}
@@ -112,7 +111,7 @@ def compile_plan(
         pins={h: frozenset(pins[h]) for h in sorted(pins) if h in host_rules},
         nets=NetSets(
             allow=tuple(sorted(allow_nets, key=lambda t: (t[0].network_address, t[0].prefixlen, t[1].pointer))),
-            deny=deny_nets,
+            deny=tuple(deny_nets),
             governed=frozenset(governed),
             never=tuple(never),
         ),

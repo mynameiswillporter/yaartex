@@ -246,7 +246,6 @@ def _halt(eng: Engagement, docker: Docker) -> None:
 
 
 def _close_open_run(eng: Engagement, reason: str) -> None:
-    """Close the run the audit writer holds open, if it is reachable and one is."""
     client = EventClient(eng.layout.supervisor_socket)
     try:
         if asyncio.run(client.ping()).event.get("state") == "open":

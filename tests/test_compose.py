@@ -177,7 +177,6 @@ class NftNeverListAndUdp(unittest.TestCase):
         self.assertLess(drop, self.at('oifname "lo" accept'))
 
     def test_a_plan_without_the_never_list_or_allowing_the_gateway_is_not_rendered(self):
-        from dataclasses import replace as rep
         from scope.compile import compile_plan
         bare = compile_plan(concrete_manifest(), PINS, never=())
         with self.assertRaisesRegex(RenderError, "never-list"):
@@ -443,7 +442,6 @@ class Provisioning(ProvisionCase):
         self.assertIn("NOSUPERUSER", (self.home / "acme-2026-12/config/pg-init-app-role.sh").read_text())
 
     def test_a_profile_cannot_hand_artex_the_superuser_password(self):
-        from compose.image import parse_profile
         profile = replace(make_profile(), secret_env={"DATABASE_URL": "postgres://u:{db_admin_password}@h/d"})
         with self.assertRaises(KeyError):
             secrets.write_env_files(self.dir, profile, {"db_admin_password": "x", "db_password": "y", "llm_api_key": "k"})
