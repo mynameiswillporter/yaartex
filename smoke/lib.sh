@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Shared helpers for the infra smoke scripts. These need a Docker host with nftables and the pinned ARTEX image.
-# They were not run where this code was written, so they are unproven until you run them.
 set -euo pipefail
 
 ARTEX="${ARTEX:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/artex}"
@@ -29,12 +28,59 @@ PY
 }
 
 compose() { docker compose -f "$ARTEX_HOME/$ENGAGEMENT/compose.yml" --project-directory "$ARTEX_HOME/$ENGAGEMENT" "$@"; }
-# stream_has key=value ... : some scope.decision event carries every given field value.
-stream_has() {
-  python3 - "$ARTEX_HOME/$ENGAGEMENT/audit/stream.jsonl" "$@" <<'PY'
-import json, sys
-want = dict(a.split("=", 1) for a in sys.argv[2:])
-rows = (json.loads(l) for l in open(sys.argv[1]) if l.strip())
-sys.exit(0 if any(all(r.get(k) == v for k, v in want.items()) for r in rows if r["type"] == "scope.decision") else 1)
+in_artex() { compose exec -T "$@"; }
+
+STREAM() { echo "$ARTEX_HOME/$ENGAGEMENT/audit/stream.jsonl"; }
+stream_len() { wc -l < "$(STREAM)"; }
+
+stream_new_has() {
+  python3 - "$(STREAM)" "$@" <<'PY'
+import json, sys, time
+path, since, *pairs = sys.argv[1:]
+want = dict(a.split("=", 1) for a in pairs)
+deadline = time.time() + 10
+while True:
+    rows = [json.loads(l) for l in open(path).read().splitlines()[int(since):] if l.strip()]
+    if any(all(r.get(k) == v for k, v in want.items()) for r in rows if r["type"] == "scope.decision"):
+        sys.exit(0)
+    if time.time() > deadline:
+        sys.exit(1)
+    time.sleep(0.5)
 PY
+}
+
+pinned_ip() { python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['pins'][sys.argv[2]][0])" "$ARTEX_HOME/$ENGAGEMENT/provision.json" "$1"; }
+
+EXPECTED_ARTEX_UID="${EXPECTED_ARTEX_UID:-0}"
+EXPECTED_ARTEX_CAPS="${EXPECTED_ARTEX_CAPS:-CHOWN FOWNER SETGID SETUID}"
+
+artex_caps_exact() {
+  docker inspect "$(compose ps -aq artex)" --format '{{json .HostConfig}}' | python3 -c '
+import json, sys
+host = json.load(sys.stdin)
+add = sorted(c.removeprefix("CAP_") for c in host["CapAdd"] or [])
+sys.exit(0 if host["CapDrop"] == ["ALL"] and add == sorted(sys.argv[1:]) else 1)' $EXPECTED_ARTEX_CAPS
+}
+
+deny_all_drops() {
+  local file="$1" app_ip nets first c before after
+  app_ip="$(pinned_ip "$APP_HOST")"
+  nets=($(docker inspect "$(compose ps -q gate)" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}'))
+  first="${nets[0]}"
+  c="$(docker create --cap-add NET_ADMIN --network "$first" -v "$file:/deny-all.nft:ro" --entrypoint sleep "$TOOL_IMAGE" 120)"
+  for n in "${nets[@]:1}"; do docker network connect "$n" "$c"; done
+  docker start "$c" >/dev/null
+  before="$(docker exec "$c" curl -s -m 5 -o /dev/null -w '%{exitcode}' "http://$app_ip/" || true)"
+  docker exec "$c" nft -f /deny-all.nft
+  after="$(docker exec "$c" curl -s -m 5 -o /dev/null -w '%{exitcode}' "http://$app_ip/" || true)"
+  docker rm -f "$c" >/dev/null
+  echo "before=$before after=$after"
+  [[ "$before" == 0 && "$after" == 28 ]]
+}
+
+start_artex() {
+  [[ "$(compose ps -a artex --format '{{.State}}')" == running ]] || compose start artex >/dev/null
+  for _ in $(seq 30); do [[ "$(compose ps -a artex --format '{{.State}}')" == running ]] && break; sleep 1; done
+  sleep 3
+  [[ "$(compose ps -a artex --format '{{.State}}')" == running ]]
 }

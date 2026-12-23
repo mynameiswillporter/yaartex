@@ -3,7 +3,7 @@
 # once the stack exists and before the gates that send traffic (smoke/lab/lab.sh attach uses it).
 set -euo pipefail
 cd "$(dirname "$0")"
-for s in bringup egress-forced ca-trust killswitch; do
+for s in bringup egress-forced ca-trust artex-live killswitch; do
   echo "### $s"
   ./$s.sh
   if [[ $s == bringup && -n "${AFTER_BRINGUP:-}" ]]; then $AFTER_BRINGUP; fi

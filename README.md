@@ -34,7 +34,7 @@ Exit codes: 0 ok or allow, 1 refused or block, 2 error.
 
 ```
 ./run.sh                 # manifest, oracle fixtures, scope explain, every unit and component test
-smoke/all.sh             # on the Docker host: bring-up, forced egress, CA trust, kill switch
+smoke/all.sh             # on the Docker host: bring-up, forced egress, CA trust, the started ARTEX container, kill switch
 ```
 
 `smoke/lab/lab.sh` stands up a throwaway target for those gates, an internal Docker network of RFC 5737 addresses with its own CA and three servers, so nothing outside the host is touched:

@@ -60,7 +60,7 @@ Import direction is tested: `scope` imports nothing but `manifest`, `proxy` and 
 | Rendered compose and nft goldens, and the ruleset loading into a kernel | unit tests, here (rootless network namespace) |
 | nft redirect forcing a different-uid client through the proxy, proxy-mark exemption and a forged proxy uid, DNS redirect, selective splice, audit stream, UDP drop, deny-hostname address drop, marked sockets blocked from loopback | `smoke/netns_redirect.py`, here (rootless namespaces, not Docker) |
 | Lifecycle crash, teardown and secret-permission cases | unit tests with a fake Docker, here |
-| Compose bring-up, healthchecks, gate image build, forced egress, ulogd network-layer logging, kill switch, teardown | `smoke/*.sh` against `smoke/lab` on rootless Docker 29.10, all pass |
+| Compose bring-up, healthchecks, gate image build, forced egress, ulogd network-layer logging, the started ARTEX container's uid and capability set, a forged proxy uid inside it, kill switch, teardown | `smoke/*.sh` against `smoke/lab` on rootless Docker 29.10, all pass |
 | CA trust against the real ARTEX image | `smoke/ca-trust.sh` (curl, Python), then ARTEX's own Go client and `httpx` by hand. Chromium does not trust it |
 | The real image booting under containment, its migrations as `artex_app`, its task API | by hand on that host, see the open items below |
 
