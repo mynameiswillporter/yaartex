@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from typing import Awaitable, Callable
+from urllib.parse import unquote_plus
 
 from audit.client import AuditUnavailable
 from proxy.decisions import DecisionLog
@@ -18,6 +19,7 @@ from scope.model import (
     Decision, HOST_NOT_GOVERNED, HOST_SNI_MISMATCH, HTTP_MALFORMED, Hostname, Layer, TargetClass, Verdict,
     parse_hostname,
 )
+from scope.paths import forward_target
 from scope.plan import ScopePlan
 
 MAX_HEAD = 16 * 1024
@@ -25,6 +27,8 @@ MAX_HEADERS = 100
 IDLE_S = 30.0
 _TOKEN = re.compile(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _OVERRIDE_HEADERS = ("x-http-method-override", "x-http-method", "x-method-override")
+_OVERRIDE_QUERY_KEYS = frozenset({"_method", "_http_method"})
+MAX_TRAILER_LINES = 32
 _STRIPPED = {"connection", "proxy-connection", "keep-alive"}
 
 Connect = Callable[[IPv4Address, int, "Hostname | None", bool], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
@@ -81,9 +85,22 @@ def parse_head(raw: bytes) -> RequestHead:
     length, chunked = _framing(named)
     path = _origin_path(target, hosts[0])
     overrides = tuple(
-        part.strip() for h in _OVERRIDE_HEADERS for v in named.get(h, ()) for part in v.split(",") if part.strip()
+        part.strip()
+        for v in (*(v for h in _OVERRIDE_HEADERS for v in named.get(h, ())), *_query_overrides(path))
+        for part in v.split(",")
+        if part.strip()
     )
     return RequestHead(method, path, host, host_port, tuple(headers), length, chunked, overrides)
+
+
+def _query_overrides(target: str) -> list[str]:
+    """Values of the query keys that common frameworks read as the method. Best effort: it names the usual ones."""
+    values = []
+    for pair in re.split(r"[&;]", target.partition("?")[2]):
+        key, _, value = pair.partition("=")
+        if unquote_plus(key).casefold() in _OVERRIDE_QUERY_KEYS:
+            values.append(unquote_plus(value))
+    return values
 
 
 def _request_line(line: bytes) -> tuple[str, str, str]:
@@ -156,7 +173,7 @@ async def read_head(reader: asyncio.StreamReader) -> bytes:
 
 
 def serialize_head(head: RequestHead) -> bytes:
-    out = [f"{head.method} {head.path} HTTP/1.1".encode("ascii")]
+    out = [f"{head.method} {forward_target(head.path)} HTTP/1.1".encode("ascii")]
     out += [f"{n}: {v}".encode("latin-1") for n, v in head.headers if n.lower() not in _STRIPPED]
     out.append(b"Connection: close")
     return b"\r\n".join(out) + b"\r\n\r\n"
@@ -177,16 +194,24 @@ async def forward_body(head: RequestHead, src: asyncio.StreamReader, dst: asynci
             if await src.readexactly(2) != b"\r\n":
                 raise Malformed("chunk not terminated")
             dst.write(b"\r\n")
-        while True:
-            trailer = await asyncio.wait_for(src.readuntil(b"\r\n"), IDLE_S)
-            dst.write(trailer)
-            if trailer == b"\r\n":
-                break
-            if len(trailer) > MAX_HEAD:
-                raise Malformed("trailer too large")
+        await _drop_trailers(src)
+        dst.write(b"\r\n")
     else:
         await _copy(src, dst, head.body_length or 0)
     await dst.drain()
+
+
+async def _drop_trailers(src: asyncio.StreamReader) -> None:
+    """Read the trailer section to its blank line and forward none of it. A trailer is a second place for bytes the
+    upstream could parse as another request, and nothing downstream needs one."""
+    for _ in range(MAX_TRAILER_LINES):
+        line = await asyncio.wait_for(src.readuntil(b"\r\n"), IDLE_S)
+        if line == b"\r\n":
+            return
+        name, sep, value = line[:-2].partition(b":")
+        if len(line) > MAX_HEAD or not sep or not _TOKEN.match(name) or re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value):
+            raise Malformed("malformed trailer")
+    raise Malformed("too many trailers")
 
 
 async def _copy(src: asyncio.StreamReader, dst: asyncio.StreamWriter, count: int) -> None:

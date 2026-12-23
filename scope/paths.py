@@ -8,9 +8,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 MAX_DECODE_ROUNDS = 3
+_PERCENT_U = re.compile(r"%u", re.IGNORECASE)
+_SEGMENT_SAFE = "!$&'()*+,=:@"
 
 
 class Ambiguous(ValueError):
@@ -18,7 +20,25 @@ class Ambiguous(ValueError):
 
 
 def normalize_path(target: str) -> str:
-    path = _split_off_query(target)
+    """The comparison form: decoded, folded, dot-resolved. `path_deny` patterns match this."""
+    segments, _ = _resolve(target)
+    return "/" + "/".join(_fold(seg) for seg in segments)
+
+
+def forward_target(target: str) -> str:
+    """The origin-form target the proxy sends upstream: the decided path re-encoded with its case kept, then the query
+    untouched. The backend receives the path that was judged, so the two cannot read it differently."""
+    segments, trailing_slash = _resolve(target)
+    path = "/" + "/".join(quote(seg, safe=_SEGMENT_SAFE) for seg in segments)
+    if trailing_slash and segments:
+        path += "/"
+    return path + (("?" + target.partition("?")[2]) if "?" in target else "")
+
+
+def _resolve(target: str) -> tuple[list[str], bool]:
+    if "#" in target:
+        raise Ambiguous("fragment in a request target")
+    path = target.split("?", 1)[0]
     if not path.startswith("/"):
         raise Ambiguous(f"not an origin-form path: {target!r}")
     path = _decode_to_fixpoint(path)
@@ -38,22 +58,27 @@ def normalize_path(target: str) -> str:
         seg = seg.rstrip(" .")
         if seg:
             segments.append(seg)
-    return "/" + "/".join(segments)
+    return segments, path.endswith("/")
 
 
-def _split_off_query(target: str) -> str:
-    for delim in ("#", "?"):
-        target = target.split(delim, 1)[0]
-    return target
+def _fold(segment: str) -> str:
+    for _ in range(MAX_DECODE_ROUNDS):
+        folded = unicodedata.normalize("NFKC", segment.casefold())
+        if folded == segment:
+            break
+        segment = folded
+    return segment
 
 
 def _decode_to_fixpoint(path: str) -> str:
     for _ in range(MAX_DECODE_ROUNDS + 1):
+        if _PERCENT_U.search(path):
+            raise Ambiguous("%u escape in path")
         try:
             decoded = unquote(path, errors="strict")
         except UnicodeDecodeError as exc:
             raise Ambiguous("invalid or overlong UTF-8 in percent-encoding") from exc
-        decoded = unicodedata.normalize("NFKC", decoded).replace("\\", "/").casefold()
+        decoded = unicodedata.normalize("NFKC", decoded).replace("\\", "/")
         if "\x00" in decoded:
             raise Ambiguous("NUL in path")
         if decoded == path:

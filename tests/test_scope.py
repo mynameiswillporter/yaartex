@@ -1,6 +1,9 @@
 import json
+import posixpath
+import random
 import sys
 import unittest
+from urllib.parse import unquote
 from ipaddress import IPv4Address as IP, IPv6Network
 from pathlib import Path
 
@@ -9,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from manifest.load import ManifestInvalid, load, parse  # noqa: E402
 from scope.compile import compile_plan, required_hosts  # noqa: E402
 from scope.model import ClientKind, Hostname, Layer, Mitm, Refuse, Splice, TargetClass, Verdict  # noqa: E402
-from scope.paths import Ambiguous, normalize_path, path_matches  # noqa: E402
+from scope.paths import Ambiguous, forward_target, normalize_path, path_matches  # noqa: E402
 from scope.plan import PlanError, ScopePlan  # noqa: E402
 from stream.events import EVENT_FIELDS, FIELD_ENUMS  # noqa: E402
 from tests.support import GOLDEN, PINS, ROOT, concrete_manifest, concrete_raw, example_plan  # noqa: E402
@@ -23,7 +26,6 @@ class NormalizePathTable(unittest.TestCase):
         ("plain", "/api/users", "/api/users"),
         ("root", "/", "/"),
         ("query dropped", "/api/users?id=1&x=%2e%2e", "/api/users"),
-        ("fragment dropped", "/api/users#frag", "/api/users"),
         ("case folded", "/ADMIN/Users", "/admin/users"),
         ("dot segment", "/a/./b", "/a/b"),
         ("dotdot", "/a/b/../c", "/a/c"),
@@ -61,7 +63,43 @@ class NormalizePathTable(unittest.TestCase):
         ("not origin-form", "*"),
         ("authority form", "example.com:443"),
         ("empty", ""),
+        ("fragment hides a dotdot", "/x#/../admin/y"),
+        ("fragment after query", "/x?a=1#frag"),
+        ("legacy %u escape", "/%u0061dmin/x"),
+        ("legacy %U escape", "/%U0061dmin/x"),
+        ("legacy %u escape behind one decode", "/%25u0061dmin/x"),
     ]
+
+    FORWARDS = [
+        ("plain", "/api/users", "/api/users"),
+        ("case kept, query untouched", "/Api/Users?Id=1&x=%2e%2e", "/Api/Users?Id=1&x=%2e%2e"),
+        ("semicolon dotdot resolved", "/admin/..;/x", "/x"),
+        ("backslash dotdot resolved", "/admin/..\\x", "/x"),
+        ("encoded backslash dotdot resolved", "/admin/..%5cx", "/x"),
+        ("encoded semicolon dotdot resolved", "/admin/%2e%2e;/x", "/x"),
+        ("encoded slash is a slash", "/a%2fb/c", "/a/b/c"),
+        ("double encoded dots", "/%252e%252e/admin", "/admin"),
+        ("param stripped", "/admin;jsessionid=1/x", "/admin/x"),
+        ("trailing slash kept", "/a/b/../c/", "/a/c/"),
+        ("root", "//", "/"),
+        ("utf8 re-encoded", "/caf%c3%a9 x/y", "/caf%C3%A9%20x/y"),
+        ("literal percent re-encoded", "/100%25", "/100%25"),
+        ("empty query kept", "/a?", "/a?"),
+    ]
+
+    def test_forward_target_is_the_judged_path_and_survives_a_second_decode(self):
+        for label, raw, want in self.FORWARDS:
+            with self.subTest(label):
+                got = forward_target(raw)
+                self.assertEqual(got, want)
+                self.assertEqual(normalize_path(got), normalize_path(raw))
+                self.assertEqual(forward_target(got), got)
+
+    def test_forward_target_refuses_what_normalize_path_refuses(self):
+        for label, raw in self.AMBIGUOUS:
+            with self.subTest(label):
+                with self.assertRaises(Ambiguous):
+                    forward_target(raw)
 
     def test_normalizes(self):
         for label, raw, want in self.NORMALIZES:
@@ -95,6 +133,51 @@ class NormalizePathTable(unittest.TestCase):
         self.assertTrue(path_matches("*", "/anything"))
         with self.assertRaises(ValueError):
             path_matches("admin", "/admin")
+
+
+class ForwardedPathAgreesWithEveryLenientBackend(unittest.TestCase):
+    """Whatever the decision allowed, no plausible backend reading of the path the proxy sends upstream reaches /admin."""
+
+    TOKENS = ["/", "/", "admin", "ADMIN", "%2e", "%2E", "%2f", "%5c", "\\", ";", ".", "..", "%252e", "%252f", "%25255c",
+              "%00", "%3f", "%23", "%20", "a", "%61", "%2561", ";a=b/", "/./", "/../", "%u002e", "%e2%80%8b", "%ef%bc%8f",
+              "%c0%af", "%", "%25", "x"]
+
+    @staticmethod
+    def backend_views(target: str) -> set[str]:
+        views = set()
+        for rounds in range(4):
+            path = target.split("?", 1)[0]
+            try:
+                for _ in range(rounds):
+                    path = unquote(path, errors="strict")
+            except UnicodeDecodeError:
+                continue
+            for fold in (False, True):
+                p = path.replace("\\", "/") if fold else path
+                for strip in (False, True):
+                    q = "/".join(seg.split(";", 1)[0] for seg in p.split("/")) if strip else p
+                    if "\x00" in q or "?" in q:
+                        continue
+                    n = posixpath.normpath(q)
+                    views.add(("/" + n.lstrip("/")).lower())
+        return views
+
+    def test_seeded_random_targets(self):
+        rng = random.Random(7)
+        checked = 0
+        for _ in range(4000):
+            target = "/" + "".join(rng.choice(self.TOKENS) for _ in range(rng.randint(1, 7)))
+            try:
+                normalize_path(target)
+                sent = forward_target(target)
+            except Ambiguous:
+                continue
+            if path_matches("/admin/*", normalize_path(target)):
+                continue
+            checked += 1
+            for view in self.backend_views(sent):
+                self.assertFalse(path_matches("/admin/*", view), (target, sent, view))
+        self.assertGreater(checked, 500)
 
 
 class LoadTests(unittest.TestCase):
@@ -220,6 +303,12 @@ class RequestVerdictTable(unittest.TestCase):
         ("semicolon", "GET", "/admin;a=b/x", "block", "/scope/app/0/path_deny/0"),
         ("double slash", "GET", "//admin//x", "block", "/scope/app/0/path_deny/0"),
         ("query hides nothing", "GET", "/admin?x=/ok", "block", "/scope/app/0/path_deny/0"),
+        ("semicolon dotdot out of deny", "GET", "/admin/..;/x", "allow", "/scope/app/0"),
+        ("semicolon dotdot into deny", "GET", "/x/..;/admin/y", "block", "/scope/app/0/path_deny/0"),
+        ("backslash dotdot into deny", "GET", "/x/..\\admin/y", "block", "/scope/app/0/path_deny/0"),
+        ("encoded backslash dotdot into deny", "GET", "/x/..%5cadmin/y", "block", "/scope/app/0/path_deny/0"),
+        ("fragment", "GET", "/x#/../admin/y", "block", "builtin:path_ambiguous"),
+        ("legacy %u escape", "GET", "/%u0061dmin/x", "block", "builtin:path_ambiguous"),
         ("overlong utf8", "GET", "/%c0%ae%c0%ae/admin", "block", "builtin:path_ambiguous"),
         ("encoded NUL", "GET", "/admin%00.png", "block", "builtin:path_ambiguous"),
         ("sibling is allowed", "GET", "/administrator", "allow", "/scope/app/0"),

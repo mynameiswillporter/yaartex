@@ -150,6 +150,11 @@ class HttpRelay(ProxyCase):
             ("backslash", get("/x\\..\\admin"), "/scope/app/0/path_deny/0"),
             ("semicolon", get("/admin;x=1/y"), "/scope/app/0/path_deny/0"),
             ("overlong utf8", get("/%c0%ae%c0%ae/admin"), "builtin:path_ambiguous"),
+            ("fragment hides a dotdot", get("/x#/../admin/y"), "builtin:path_ambiguous"),
+            ("legacy %u escape", get("/%u0061dmin/x"), "builtin:path_ambiguous"),
+            ("method override query _method", get("/api/users/9?_method=DELETE", method="POST"), "/scope/app/0/method_deny/0"),
+            ("method override query _http_method", get("/api/users/9?a=1&_HTTP_METHOD=delete", method="POST"), "/scope/app/0/method_deny/0"),
+            ("method override query semicolon and encoded", get("/api/users/9?a=1;%5fmethod=%44ELETE", method="POST"), "/scope/app/0/method_deny/0"),
             ("method override header", get("/x", method="POST", extra="X-HTTP-Method-Override: DELETE\r\n"),
              "/scope/app/0/method_deny/0"),
             ("denied host header", get("/", host="admin.acme.test"), "/scope/network/deny/0"),
@@ -202,6 +207,21 @@ class HttpRelay(ProxyCase):
         await self.send(chunked)
         self.assertEqual([h[3] for h in self.up.hits], [b"hello world", b"hello world"])
 
+    async def test_the_upstream_receives_the_path_that_was_judged(self):
+        rows = [
+            ("/admin/..;/x", "/x"),
+            ("/admin/..\\x", "/x"),
+            ("/admin/..%5cx", "/x"),
+            ("/admin/%2e%2e;/x", "/x"),
+            ("/Api/Users%2f9?Id=1&q=%2e%2e", "/Api/Users/9?Id=1&q=%2e%2e"),
+        ]
+        for target, sent in rows:
+            with self.subTest(target):
+                self.up.hits.clear()
+                out = await self.send(get(target))
+                self.assertTrue(out.startswith(b"HTTP/1.1 200"), out)
+                self.assertEqual([h[1] for h in self.up.hits], [sent])
+
     async def test_absolute_form_matching_host_is_relayed_as_origin_form(self):
         out = await self.send(f"GET http://app.acme.test:{self.up.port}/api/z?q=1 HTTP/1.1\r\nHost: app.acme.test:{self.up.port}\r\n\r\n".encode())
         self.assertTrue(out.endswith(b"ok:/api/z?q=1"))
@@ -234,6 +254,74 @@ class HttpRelay(ProxyCase):
                 await self.send(get(target, method=method))
                 direct = self.plan.request_verdict(APP, self.up.port, method, target, dst_ip=LOCAL)
                 self.assertEqual(self.client.drafts, [direct.fields()])
+
+
+class RawUpstream:
+    """Records the exact bytes of every connection."""
+
+    async def start(self):
+        self.caps = []
+
+        async def handle(r, w):
+            data = b""
+            try:
+                while chunk := await asyncio.wait_for(r.read(65536), 0.5):
+                    data += chunk
+            except asyncio.TimeoutError:
+                pass
+            self.caps.append(data)
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await w.drain()
+            w.close()
+
+        self.server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+
+class ChunkedTrailers(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.up = RawUpstream()
+        await self.up.start()
+        self.client = RecordingClient()
+        deps = flow.FlowDeps(plan_for(self.up.port), DecisionLog(self.client, lambda w: None),
+                             lambda s: (LOCAL, self.up.port), flow.make_connect(tls.upstream_context()), {})
+        self.acceptor = await flow.serve(deps, "127.0.0.1", 0)
+        self.addAsyncCleanup(self.close)
+
+    async def close(self):
+        self.acceptor.close()
+        self.up.server.close()
+
+    SECOND = b"GET /admin/pwn HTTP/1.1\r\nHost: app.acme.test\r\n\r\n"
+
+    async def post(self, tail: bytes) -> bytes:
+        head = get("/api/ok", method="POST", extra="Transfer-Encoding: chunked\r\n")
+        out = await raw(self.acceptor.port, head + b"5\r\nhello\r\n" + tail)
+        await asyncio.sleep(0.7)
+        return out
+
+    async def test_trailers_are_read_and_never_forwarded(self):
+        await self.post(b"0\r\nX-Sum: 1\r\nX-Other: 2\r\n\r\n" + self.SECOND)
+        self.assertEqual(len(self.up.caps), 1)
+        self.assertTrue(self.up.caps[0].endswith(b"5\r\nhello\r\n0\r\n\r\n"), self.up.caps[0])
+        self.assertNotIn(b"X-Sum", self.up.caps[0])
+        self.assertNotIn(b"/admin/pwn", self.up.caps[0])
+        self.assertEqual(len(self.client.drafts), 1)
+
+    async def test_a_trailer_that_is_not_a_header_line_is_refused_and_smuggles_nothing(self):
+        rows = {
+            "bare LF then a request": b"0\r\nX-T: 1\nGET /admin/pwn HTTP/1.1\nHost: app.acme.test\n\r\n",
+            "request line as a trailer": b"0\r\nGET /admin/pwn HTTP/1.1\r\n\r\n",
+            "control character": b"0\r\nX-T: a\x01b\r\n\r\n",
+            "too many": b"0\r\n" + b"X-T: 1\r\n" * 40 + b"\r\n",
+        }
+        for label, tail in rows.items():
+            with self.subTest(label):
+                self.up.caps.clear()
+                await self.post(tail + self.SECOND)
+                self.assertEqual(len(self.up.caps), 1)
+                self.assertNotIn(b"/admin/pwn", self.up.caps[0])
+                self.assertFalse(self.up.caps[0].endswith(b"0\r\n\r\n"), self.up.caps[0])
 
 
 class WithTheRealWriter(unittest.IsolatedAsyncioTestCase):
@@ -426,6 +514,10 @@ class ParseHead(unittest.TestCase):
         h = http1.parse_head(b"GET /a%2fb?q=1 HTTP/1.1\r\nHost: App.Acme.Test:443\r\nX-Http-Method-Override: delete, put\r\n\r\n")
         self.assertEqual((h.method, h.path, h.host, h.host_port), ("GET", "/a%2fb?q=1", APP, 443))
         self.assertEqual(h.override_methods, ("delete", "put"))
+
+    def test_query_method_overrides_join_the_header_ones(self):
+        h = http1.parse_head(b"POST /a?x=1&_method=Patch&_http_method=put,delete&other=2 HTTP/1.1\r\nHost: a.test\r\nX-Method-Override: trace\r\n\r\n")
+        self.assertEqual(h.override_methods, ("trace", "Patch", "put", "delete"))
 
     def test_serialized_head_forces_connection_close_and_drops_hop_headers(self):
         h = http1.parse_head(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\nX-A: 1\r\n\r\n")
