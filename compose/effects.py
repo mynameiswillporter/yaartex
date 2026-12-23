@@ -1,0 +1,114 @@
+"""The impure edge: Docker, DNS and the engagement directory. Everything else in compose/ is pure or takes these as arguments."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import tarfile
+from dataclasses import dataclass
+from ipaddress import IPv4Address
+from pathlib import Path
+
+from scope.model import Hostname
+
+
+class DockerError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class ServiceStatus:
+    state: str
+    health: str
+
+
+class Docker:
+    def __init__(self, runner=subprocess.run) -> None:
+        self._run = runner
+
+    def _docker(self, *args: str, check: bool = True, timeout: float = 300) -> subprocess.CompletedProcess:
+        proc = self._run(["docker", *args], capture_output=True, timeout=timeout)
+        if check and proc.returncode != 0:
+            raise DockerError(f"docker {' '.join(args[:3])} failed: {proc.stderr.decode(errors='replace').strip()}")
+        return proc
+
+    def _compose(self, compose_file: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return self._docker("compose", "-f", str(compose_file), "--project-directory", str(compose_file.parent), *args, check=check)
+
+    def image_id(self, ref: str) -> str | None:
+        proc = self._docker("image", "inspect", "--format", "{{.Id}}", ref, check=False)
+        return proc.stdout.decode().strip() if proc.returncode == 0 else None
+
+    def build(self, tag: str, context: Path, dockerfile: Path) -> str:
+        self._docker("build", "-t", tag, "-f", str(dockerfile), str(context), timeout=1800)
+        image = self.image_id(tag)
+        if image is None:
+            raise DockerError(f"built {tag} but cannot inspect it")
+        return image
+
+    def copy_from_image(self, ref: str, path: str) -> bytes:
+        """Read one file out of an image without starting it: create, cp as a tar stream, remove."""
+        cid = self._docker("create", ref).stdout.decode().strip()
+        try:
+            raw = self._docker("cp", f"{cid}:{path}", "-").stdout
+        finally:
+            self._docker("rm", "-f", cid, check=False)
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            data = tar.extractfile(tar.getmembers()[0])
+            if data is None:
+                raise DockerError(f"{path} in {ref} is not a regular file")
+            return data.read()
+
+    def up(self, compose_file: Path, services: list[str]) -> None:
+        self._compose(compose_file, "up", "-d", *services)
+
+    def create(self, compose_file: Path, service: str) -> None:
+        self._compose(compose_file, "create", service)
+
+    def start(self, compose_file: Path, service: str) -> None:
+        self._compose(compose_file, "start", service)
+
+    def stop(self, compose_file: Path, service: str) -> None:
+        self._compose(compose_file, "stop", service, check=False)
+
+    def kill(self, compose_file: Path, service: str, signal: str) -> None:
+        self._compose(compose_file, "kill", "-s", signal, service, check=False)
+
+    def down(self, compose_file: Path) -> None:
+        self._compose(compose_file, "down", "-v", "--remove-orphans", check=False)
+
+    def status(self, compose_file: Path, service: str) -> ServiceStatus:
+        proc = self._compose(compose_file, "ps", "-a", "--format", "json", service, check=False)
+        for line in proc.stdout.decode().splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            return ServiceStatus(row.get("State", "unknown"), row.get("Health") or "none")
+        return ServiceStatus("missing", "none")
+
+
+class Resolver:
+    def resolve(self, host: Hostname) -> frozenset[IPv4Address]:
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise LookupError(f"cannot resolve {host}: {exc}") from exc
+        return frozenset(IPv4Address(info[4][0]) for info in infos)
+
+
+def write_atomic(path: Path, text: str, mode: int = 0o644) -> bool:
+    """Write only when the bytes differ, through a temp file and a rename. Returns whether it wrote."""
+    if path.exists() and path.read_text() == text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return True

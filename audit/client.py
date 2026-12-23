@@ -29,8 +29,9 @@ class EventClient:
     async def close_run(self, reason: str) -> Stamped:
         return await self._call({"op": CLOSE_RUN, "reason": reason})
 
-    async def ping(self) -> None:
-        await self._call({"op": PING})
+    async def ping(self) -> Stamped:
+        """Reachability, and the writer's run state in `event["state"]`."""
+        return await self._call({"op": PING})
 
     async def _call(self, frame: dict) -> Stamped:
         try:

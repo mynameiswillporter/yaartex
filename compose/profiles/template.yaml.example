@@ -1,0 +1,19 @@
+# One file per audited ARTEX build. Copy to <name>.yaml (here or in $ARTEX_HOME/profiles) and fill it in from the build's
+# own documentation. Nothing here is a guess the provisioner makes for you.
+digests:
+  - sha256:0000000000000000000000000000000000000000000000000000000000000000
+uid: 10001                       # the uid ARTEX runs as; must differ from the gate's proxy uid (65500)
+trust_bundles:                   # files inside the image that its TLS client reads; each is overlaid read-only
+  - /etc/ssl/certs/ca-certificates.crt
+ca_env: [SSL_CERT_FILE, REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, NODE_EXTRA_CA_CERTS]
+env:                             # non-secret; {llm_url} and {engagement_id} are substituted
+  ARTEX_LLM_URL: "{llm_url}"
+secret_env:                      # written to a 0600 env file; {secret_name} is substituted
+  DATABASE_URL: "postgres://artex:{db_password}@127.0.0.1:5432/artex"
+  ARTEX_LLM_API_KEY: "{llm_api_key}"
+generated_secrets: [db_password] # created per engagement, never defaulted
+supplied_secrets: [llm_api_key]  # the operator provides these: --secret llm_api_key=@/path
+console_port: 8081
+needs_net_raw: false
+postgres_image: postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000
+postgres_password_secret: db_password

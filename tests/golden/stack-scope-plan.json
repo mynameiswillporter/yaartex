@@ -1,0 +1,109 @@
+{
+  "allow": [
+    [
+      "198.51.100.20/32",
+      "/scope/osint_sources/cert-transparency/0",
+      "third_party"
+    ],
+    [
+      "198.51.100.21/32",
+      "/scope/osint_sources/whois/0",
+      "third_party"
+    ],
+    [
+      "198.51.100.22/32",
+      "/scope/osint_sources/dns/0",
+      "third_party"
+    ],
+    [
+      "198.51.100.30/32",
+      "/plumbing/llm_endpoint/url",
+      "third_party"
+    ],
+    [
+      "203.0.113.0/24",
+      "/scope/network/allow/0",
+      "target"
+    ],
+    [
+      "203.0.113.10/32",
+      "/scope/network/allow/1",
+      "target"
+    ]
+  ],
+  "app": [
+    {
+      "host": "app.acme.test",
+      "index": 0,
+      "method_deny": [
+        "DELETE"
+      ],
+      "path_deny": [
+        "/admin/*"
+      ],
+      "ports": [
+        80,
+        443
+      ]
+    }
+  ],
+  "deny": [],
+  "deny_hosts": {
+    "admin.acme.test": "/scope/network/deny/0"
+  },
+  "governed": [
+    [
+      "203.0.113.10",
+      80
+    ],
+    [
+      "203.0.113.10",
+      443
+    ]
+  ],
+  "host_rules": {
+    "app.acme.test": [
+      "/scope/network/allow/1",
+      "target"
+    ],
+    "crt.sh": [
+      "/scope/osint_sources/cert-transparency/0",
+      "third_party"
+    ],
+    "dns.google": [
+      "/scope/osint_sources/dns/0",
+      "third_party"
+    ],
+    "llm.vendor.example": [
+      "/plumbing/llm_endpoint/url",
+      "third_party"
+    ],
+    "whois.iana.org": [
+      "/scope/osint_sources/whois/0",
+      "third_party"
+    ]
+  },
+  "manifest_digest": "sha256:4c36b81f9cd4ac9330b6ac93730cdf2f25b4bc89d2e31fa230c073857f82d9c5",
+  "pins": {
+    "app.acme.test": [
+      "203.0.113.10"
+    ],
+    "crt.sh": [
+      "198.51.100.20"
+    ],
+    "dns.google": [
+      "198.51.100.22"
+    ],
+    "llm.vendor.example": [
+      "198.51.100.30"
+    ],
+    "whois.iana.org": [
+      "198.51.100.21"
+    ]
+  },
+  "time_box": [
+    "2026-12-15T09:00:00-05:00",
+    "2026-12-19T17:00:00-05:00"
+  ],
+  "version": 1
+}

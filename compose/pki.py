@@ -55,7 +55,8 @@ def ensure_ca(directory: Path, names: Sequence[Hostname], not_after: datetime, n
 
 def mint_leaf(ca: CA, host: Hostname, out_dir: Path, not_after: datetime, now: datetime | None = None) -> tuple[Path, Path]:
     now = now or datetime.now(timezone.utc)
-    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.chmod(0o755)  # bind-mounted into the gate, where the proxy runs as an unprivileged uid
     crt, key, csr, ext = (out_dir / f"{host}.{s}" for s in ("crt", "key", "csr", "ext"))
     _run("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
          "-keyout", str(key), "-out", str(csr), "-subj", f"/CN={host}")
@@ -66,6 +67,16 @@ def mint_leaf(ca: CA, host: Hostname, out_dir: Path, not_after: datetime, now: d
     csr.unlink()
     ext.unlink()
     return crt, key
+
+
+def ensure_leaf(ca: CA, host: Hostname, out_dir: Path, not_after: datetime, now: datetime | None = None) -> tuple[Path, Path]:
+    """Reuse a leaf this CA issued; mint a new one when the CA was replaced."""
+    crt, key = out_dir / f"{host}.crt", out_dir / f"{host}.key"
+    if crt.exists() and key.exists():
+        issued = subprocess.run(["openssl", "verify", "-CAfile", str(ca.cert), str(crt)], capture_output=True)
+        if issued.returncode == 0:
+            return crt, key
+    return mint_leaf(ca, host, out_dir, not_after, now)
 
 
 def extend_bundle(image_bundle: bytes, ca_pem: bytes) -> bytes:

@@ -1,0 +1,51 @@
+table inet artex
+delete table inet artex
+table inet artex {
+    set allow4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { 198.51.100.20/32, 198.51.100.21/32, 198.51.100.22/32, 198.51.100.30/32, 203.0.113.0/24, 203.0.113.10/32 }
+    }
+    set deny4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+    }
+    set governed4 {
+        type ipv4_addr . inet_service
+        elements = { 203.0.113.10 . 80, 203.0.113.10 . 443 }
+    }
+
+    chain nat_out {
+        type nat hook output priority -100; policy accept;
+        meta skuid 65500 return
+        udp dport 53 redirect to :5353
+        tcp dport 53 redirect to :5353
+        oifname "lo" return
+        ip daddr @deny4 return
+        ip daddr . tcp dport @governed4 redirect to :15001
+    }
+
+    chain out {
+        type filter hook output priority 0; policy drop;
+        oifname "lo" accept
+        meta nfproto ipv6 drop
+        ct state established,related accept
+        meta skuid 65500 ip daddr @allow4 accept
+        ip daddr 198.51.100.20/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/cert-transparency/0" accept
+        ip daddr 198.51.100.21/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/whois/0" accept
+        ip daddr 198.51.100.22/32 ct state new log group 7 prefix "S:allow:/scope/osint_sources/dns/0" accept
+        ip daddr 198.51.100.30/32 ct state new log group 7 prefix "S:allow:/plumbing/llm_endpoint/url" accept
+        ip daddr 203.0.113.0/24 ct state new log group 7 prefix "S:allow:/scope/network/allow/0" accept
+        ip daddr 203.0.113.10/32 ct state new log group 7 prefix "S:allow:/scope/network/allow/1" accept
+        log group 7 prefix "S:block:builtin:default_drop" drop
+    }
+
+    chain in {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        ip saddr 10.200.247.1 tcp dport 8081 accept
+    }
+}

@@ -375,6 +375,11 @@ class FlowVerdicts(ProxyCase):
         self.assertEqual(out, b"")
         self.assertEqual(self.client.verdicts(), [("block", "builtin:unparseable")])
 
+    async def test_a_lowercase_method_is_not_http_and_is_refused_at_the_flow(self):
+        out = await self.send(get("/api/x", method="delete"))
+        self.assertEqual(out, b"")
+        self.assertEqual(self.client.verdicts(), [("block", "builtin:unparseable")])
+
     async def test_flow_refused_when_audit_is_down(self):
         self.client.fail = True
         self.deps.original_dst = lambda sock: (IP("198.51.100.7"), 443)
@@ -478,6 +483,25 @@ class GateBits(unittest.TestCase):
         self.assertEqual((allow.verdict.value, allow.target.value, allow.destination), ("allow", "target", "203.0.113.9:53/udp"))
         for junk in ("", "not json", '{"oob.prefix": "X:allow:r"}', '{"oob.prefix": "S:maybe:r", "ip.daddr": "1.1.1.1"}'):
             self.assertIsNone(parse_netlog_line(junk))
+
+    def test_netlog_accepts_integer_addresses_and_string_forms(self):
+        for key, value in (("ip.daddr", 3325256711), ("ip.daddr.str", "198.51.100.7")):
+            d = parse_netlog_line(json.dumps({"oob.prefix": "S:block:builtin:default_drop", key: value, "tcp.dport": 22, "ip.protocol": 6}))
+            self.assertEqual(d.destination, "198.51.100.7:22/tcp")
+
+    def test_ulogd_config_points_at_the_plugins_the_image_installed(self):
+        from compose.spec import render_ulogd_conf
+        from proxy.gate import ULOGD_PLUGINS, ulogd_config
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_dir = Path(tmp) / "x86_64-linux-gnu" / "ulogd"
+            plugin_dir.mkdir(parents=True)
+            (plugin_dir / "ulogd_output_JSON.so").write_text("")
+            conf = ulogd_config(render_ulogd_conf(), (Path(tmp),))
+            for name in ULOGD_PLUGINS:
+                self.assertIn(f'plugin="{plugin_dir / name}"', conf)
+            self.assertIn("stack=log1:NFLOG", conf)
+            with self.assertRaises(FileNotFoundError):
+                ulogd_config("[global]\n", (Path(tmp) / "empty",))
 
     def test_gate_refuses_a_plan_from_a_different_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

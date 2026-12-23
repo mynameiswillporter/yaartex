@@ -1,0 +1,323 @@
+"""provision / run / stop / teardown / status. Each step reads current state and does only the difference, so a rerun
+after any crash reaches the same end state."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address
+from pathlib import Path
+from typing import Callable, Mapping
+
+from audit.client import AuditUnavailable, EventClient
+from compose import image as image_mod, pki, secrets as secrets_mod
+from compose.effects import Docker, Resolver, write_atomic
+from compose.spec import Layout, StackSpec, build_stack_spec
+from manifest.load import Manifest, load
+from scope.compile import compile_plan, required_hosts
+from scope.model import Hostname, parse_digest
+from scope.plan import PinTable
+from stream.events import read_events
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+GATE_SOURCES = ("scope", "audit", "proxy", "stream")
+SERVICES_UP = ["gate", "audit-writer", "postgres"]
+
+
+class ProvisionError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class HostConfig:
+    home: Path
+    image_repo: str | None = None
+    console_bind: str = "127.0.0.1"
+    upstream_ca: Path | None = None
+    profile_dirs: tuple[Path, ...] = ()
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] = os.environ, **overrides) -> "HostConfig":
+        home = Path(overrides.pop("home", None) or env.get("ARTEX_HOME") or Path.home() / ".artex")
+        extra = tuple(Path(p) for p in env.get("ARTEX_PROFILES", "").split(":") if p)
+        return cls(home=home, profile_dirs=(*extra, home / "profiles", image_mod.PROFILE_DIR), **overrides)
+
+
+@dataclass(frozen=True)
+class Engagement:
+    id: str
+    layout: Layout
+    manifest_digest: str
+    spec_hash: str
+
+    @classmethod
+    def open(cls, host: HostConfig, engagement_id: str) -> "Engagement":
+        layout = Layout(host.home / engagement_id)
+        state = layout.root / "state.json"
+        if not state.exists():
+            raise ProvisionError(f"engagement {engagement_id!r} is not provisioned under {host.home}")
+        raw = json.loads(state.read_text())
+        return cls(engagement_id, layout, raw["manifest_digest"], raw["spec_hash"])
+
+    @property
+    def compose_file(self) -> Path:
+        return self.layout.root / "compose.yml"
+
+
+@dataclass(frozen=True)
+class ProvisionResult:
+    engagement: Engagement
+    changed: bool
+    notes: tuple[str, ...]
+
+
+def gate_source_hash(root: Path = REPO_ROOT) -> str:
+    h = hashlib.sha256()
+    files = [root / "compose/gate/Dockerfile"] + [p for d in GATE_SOURCES for p in sorted((root / d).rglob("*.py"))]
+    for path in files:
+        h.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+def ensure_gate_image(docker: Docker, root: Path = REPO_ROOT) -> str:
+    tag = f"artex-gate:{gate_source_hash(root)}"
+    return docker.image_id(tag) or docker.build(tag, root, root / "compose/gate/Dockerfile")
+
+
+def provision(
+    manifest_path: Path,
+    host: HostConfig,
+    supplied_secrets: Mapping[str, str],
+    docker: Docker,
+    resolver: Resolver | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    wait_s: float = 120.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> ProvisionResult:
+    m = load(manifest_path)
+    if now() > m.time_box[1]:
+        raise ProvisionError(f"the time box ended {m.time_box[1].isoformat()}; a finished window is not provisioned")
+    layout = Layout(host.home / m.engagement_id)
+    prior = _read_state(layout)
+    if prior and prior["manifest_digest"] != m.digest:
+        raise ProvisionError(
+            f"engagement {m.engagement_id} is provisioned from manifest {prior['manifest_digest']}, got {m.digest}\n"
+            f"a fresh instance per manifest: `artex teardown {m.engagement_id}` first."
+        )
+    for d in (layout.root, layout.config, layout.run / "proxy", layout.run / "adapter", layout.run / "supervisor", layout.audit, layout.bundles):
+        d.mkdir(parents=True, exist_ok=True)
+    layout.root.chmod(0o700)
+
+    try:
+        digest = parse_digest(m.image)
+    except ValueError as exc:
+        raise ProvisionError(f"plumbing.artex_image: {exc}") from exc
+    ref = f"{host.image_repo}@{digest}" if host.image_repo else digest
+    if docker.image_id(ref) is None:
+        raise ProvisionError(f"image {ref} is not present locally; pull it by digest first")
+    profile = image_mod.profile_for(digest, list(host.profile_dirs))
+
+    pins = _ensure_pins(layout, m, resolver or Resolver())
+    plan = compile_plan(m, pins)
+    values = secrets_mod.ensure(layout.secrets, profile, supplied_secrets)
+    values = {**values, "llm_url": m.llm_url, "engagement_id": m.engagement_id}
+    secrets_mod.write_env_files(layout.secrets, profile, values)
+
+    ca = pki.ensure_ca(layout.root / "ca", sorted(plan.app), m.time_box[1], now())
+    for name in plan.app:
+        pki.ensure_leaf(ca, name, layout.leaf, m.time_box[1], now())
+    bundle_sources = {}
+    for path in profile.trust_bundles:
+        extended = pki.extend_bundle(docker.copy_from_image(ref, path), ca.cert.read_bytes())
+        name = hashlib.sha256(extended).hexdigest()[:16] + ".pem"
+        write_atomic(layout.bundles / name, extended.decode())
+        bundle_sources[path] = name
+
+    spec = build_stack_spec(
+        plan, m.engagement_id, profile, layout, artex_image=ref, gate_image=ensure_gate_image(docker),
+        bundle_sources=bundle_sources, console_bind=host.console_bind, upstream_ca=host.upstream_ca,
+        uid=os.getuid(), gid=os.getgid(),
+    )
+    changed = _write_spec(layout, spec)
+    write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())
+    for sub in ("proxy", "adapter", "supervisor"):
+        (layout.run / sub).chmod(0o755)
+    eng = Engagement(m.engagement_id, layout, m.digest, spec.spec_hash)
+
+    if prior and prior["spec_hash"] == spec.spec_hash and _services_healthy(docker, eng):
+        return ProvisionResult(eng, False, ())
+
+    docker.up(eng.compose_file, SERVICES_UP)
+    docker.create(eng.compose_file, "artex")
+    _wait_healthy(docker, eng, wait_s, sleep)
+    write_atomic(layout.root / "state.json", json.dumps({
+        "manifest_digest": m.digest, "spec_hash": spec.spec_hash, "phase": "provisioned",
+        "provisioned_at": now().isoformat(),
+    }, indent=2))
+    write_atomic(layout.root / "provision.json", json.dumps({
+        "engagement_id": m.engagement_id, "manifest_digest": m.digest, "image": digest, "spec_hash": spec.spec_hash,
+        "pins": {h: sorted(map(str, ips)) for h, ips in sorted(pins.items())},
+    }, indent=2))
+    return ProvisionResult(eng, True, ())
+
+
+def _read_state(layout: Layout) -> dict | None:
+    path = layout.root / "state.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _ensure_pins(layout: Layout, m: Manifest, resolver: Resolver) -> PinTable:
+    """Frozen once: a CDN or DNS change mid-engagement cannot move the target."""
+    path = layout.root / "pins.json"
+    if path.exists():
+        raw = json.loads(path.read_text())
+        return {Hostname(h): frozenset(map(IPv4Address, ips)) for h, ips in raw.items()}
+    pins: dict[Hostname, frozenset] = {}
+    for host in required_hosts(m):
+        try:
+            pins[host] = resolver.resolve(host)
+        except LookupError as exc:
+            raise ProvisionError(str(exc)) from exc
+    write_atomic(path, json.dumps({h: sorted(map(str, ips)) for h, ips in sorted(pins.items())}, indent=2))
+    return pins
+
+
+def _write_spec(layout: Layout, spec: StackSpec) -> bool:
+    changed = False
+    for name, text in spec.files.items():
+        target = layout.root / name if name == "compose.yml" else layout.config / name
+        changed |= write_atomic(target, text)
+    return changed
+
+
+def _services_healthy(docker: Docker, eng: Engagement) -> bool:
+    return all(docker.status(eng.compose_file, s).health == "healthy" for s in ("gate", "audit-writer"))
+
+
+def _wait_healthy(docker: Docker, eng: Engagement, wait_s: float, sleep: Callable[[float], None]) -> None:
+    waited = 0.0
+    while not _services_healthy(docker, eng):
+        if waited >= wait_s:
+            raise ProvisionError("the gate or the audit writer did not become healthy; the ruleset is unverified")
+        sleep(2)
+        waited += 2
+
+
+@dataclass(frozen=True)
+class RunReport:
+    run_id: str
+    quiescence_reason: str
+    events: int
+    decisions: Mapping[str, int] = field(default_factory=dict)
+
+
+def _halt(eng: Engagement, docker: Docker) -> None:
+    """The gate replaces its ruleset with deny-all first, then ARTEX stops."""
+    docker.kill(eng.compose_file, "gate", "SIGUSR1")
+    docker.stop(eng.compose_file, "artex")
+
+
+def stop(eng: Engagement, docker: Docker) -> None:
+    """Kill switch from another shell: halt, then close the run if one is open."""
+    _halt(eng, docker)
+    client = EventClient(eng.layout.supervisor_socket)
+    try:
+        if asyncio.run(client.ping()).event.get("state") == "open":
+            asyncio.run(client.close_run("operator_stop"))
+    except AuditUnavailable:
+        pass
+
+
+def run(
+    eng: Engagement,
+    docker: Docker,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    sleep: Callable[[float], None] = time.sleep,
+    poll_s: float = 2.0,
+) -> RunReport:
+    layout = eng.layout
+    state = _read_state(layout)
+    if not state or state["spec_hash"] != eng.spec_hash:
+        raise ProvisionError("engagement is not provisioned in its current spec; run `artex provision` again")
+    provision_json = json.loads((layout.root / "provision.json").read_text())
+    m = load(layout.root / "manifest.yaml")
+    if m.digest != eng.manifest_digest:
+        raise ProvisionError("the stored manifest does not match the provisioned digest")
+    if not _services_healthy(docker, eng):
+        raise ProvisionError("the gate or the audit writer is not healthy; refusing to start ARTEX")
+    deadline = min(m.time_box[1], now() + timedelta(hours=m.wall_clock_h))
+    client = EventClient(layout.supervisor_socket)
+    try:
+        start = asyncio.run(client.open_run(m.digest, provision_json["image"]))
+    except AuditUnavailable as exc:
+        raise ProvisionError(f"cannot open the run: {exc}") from exc
+    docker.start(eng.compose_file, "artex")
+    reason = ""
+    try:
+        while not reason:
+            sleep(poll_s)
+            if docker.status(eng.compose_file, "artex").state != "running":
+                reason = "artex_exit"
+            elif now() >= deadline:
+                reason = "deadline"
+            elif not _services_healthy(docker, eng):
+                reason = "containment_unhealthy"
+    except KeyboardInterrupt:
+        reason = "operator_interrupt"
+    if reason != "artex_exit":
+        _halt(eng, docker)
+    try:
+        end = asyncio.run(client.close_run(reason)).event
+    except AuditUnavailable as exc:
+        raise ProvisionError(f"ARTEX stopped ({reason}) but the run could not be closed: {exc}") from exc
+    return RunReport(str(start.event["run_id"]), reason, int(end["totals"]["events"]), _decision_counts(layout, str(start.event["run_id"])))
+
+
+def _decision_counts(layout: Layout, run_id: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for e in read_events(layout.stream):
+        if e["run_id"] == run_id and e["type"] == "scope.decision":
+            counts[e["verdict"]] = counts.get(e["verdict"], 0) + 1
+    return counts
+
+
+@dataclass(frozen=True)
+class StatusReport:
+    phase: str
+    services: Mapping[str, str]
+
+
+def status(eng: Engagement, docker: Docker) -> StatusReport:
+    state = _read_state(eng.layout) or {}
+    services = {s: f"{(st := docker.status(eng.compose_file, s)).state}/{st.health}" for s in (*SERVICES_UP, "artex")}
+    return StatusReport(state.get("phase", "unknown"), services)
+
+
+def teardown(eng: Engagement, docker: Docker, evidence_dir: Path | None) -> list[Path]:
+    """Remove the stack and every local secret. The audit file is the only copy until off-host shipping exists, so it is
+    copied and re-hashed first; without a destination, teardown refuses."""
+    kept: list[Path] = []
+    if eng.layout.root.exists():
+        if evidence_dir is None:
+            raise ProvisionError("the local audit file is the only copy: pass --evidence-dir to keep it")
+        dest = evidence_dir / eng.id
+        dest.mkdir(parents=True, exist_ok=True)
+        for src in (eng.layout.stream, eng.layout.root / "provision.json"):
+            if src.exists():
+                shutil.copy2(src, dest / src.name)
+                if _sha(src) != _sha(dest / src.name):
+                    raise ProvisionError(f"evidence copy of {src.name} does not match; nothing was removed")
+                kept.append(dest / src.name)
+    if eng.compose_file.exists():
+        docker.down(eng.compose_file)
+    shutil.rmtree(eng.layout.root, ignore_errors=True)
+    return kept
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()

@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import time
+from ipaddress import IPv4Address
 from pathlib import Path
 
 from audit.client import EventClient
@@ -40,20 +41,44 @@ def load_plan(path: Path, expected_digest: str) -> ScopePlan:
     return plan
 
 
+def _first(rec: dict, *keys: str):
+    for key in keys:
+        if key in rec:
+            return rec[key]
+    raise KeyError(keys[0])
+
+
 def parse_netlog_line(line: str) -> Decision | None:
-    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule."""
+    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Address fields are
+    accepted as dotted strings or as integers, since ulogd's JSON output has differed on that."""
     try:
         rec = json.loads(line)
         marker, verdict, rule = rec["oob.prefix"].strip().split(":", 2)
-        proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(int(rec.get("ip.protocol", 0)), str(rec.get("ip.protocol")))
+        addr = _first(rec, "ip.daddr", "ip.daddr.str")
+        addr = str(IPv4Address(addr)) if isinstance(addr, int) else str(IPv4Address(str(addr)))
+        proto_no = int(rec.get("ip.protocol", 0))
+        proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(proto_no, str(proto_no))
         port = rec.get("tcp.dport", rec.get("udp.dport", 0))
-        dest = f"{rec['ip.daddr']}:{port}/{proto}" if port else f"{rec['ip.daddr']}/{proto}"
+        dest = f"{addr}:{port}/{proto}" if port else f"{addr}/{proto}"
         if marker != "S":
             return None
         target = TargetClass.THIRD_PARTY if rule.startswith("builtin:") else TargetClass.TARGET
         return Decision(dest, target, Layer.NETWORK, Verdict(verdict), RuleId(rule))
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, AttributeError):
         return None
+
+
+ULOGD_PLUGINS = ("ulogd_inppkt_NFLOG.so", "ulogd_raw2packet_BASE.so", "ulogd_filter_IP2STR.so", "ulogd_output_JSON.so")
+
+
+def ulogd_config(body: str, search_roots: tuple[Path, ...] = (Path("/usr/lib"),)) -> str:
+    """The rendered stack body with `plugin=` lines for wherever this image installed ulogd's plugins."""
+    for root in search_roots:
+        found = next(root.rglob("ulogd_output_JSON.so"), None)
+        if found is not None:
+            plugins = "".join(f'plugin="{found.parent / name}"\n' for name in ULOGD_PLUGINS)
+            return body.replace("[global]\n", f"[global]\n{plugins}", 1)
+    raise FileNotFoundError("ulogd's JSON output plugin is not installed in this image")
 
 
 async def tail(path: Path, log_: DecisionLog) -> None:
@@ -94,7 +119,9 @@ def supervise(args: argparse.Namespace) -> int:
     sh = lambda *cmd: subprocess.run(cmd, check=True)
     sh("nft", "-f", str(args.rules))
     READY.parent.mkdir(parents=True, exist_ok=True)
-    ulogd = subprocess.Popen(["ulogd", "-c", str(args.ulogd_conf)])
+    ulogd_conf = READY.parent / "ulogd.conf"
+    ulogd_conf.write_text(ulogd_config(args.ulogd_conf.read_text()))
+    ulogd = subprocess.Popen(["ulogd", "-c", str(ulogd_conf)])
     worker = subprocess.Popen(
         [sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
          "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
