@@ -2,6 +2,10 @@
 
 v1 is stock, audited ARTEX in a container with a measurement and containment layer around it. Its job is to produce numbers (re-trigger miss rate, recall, discovery, variance) that decide whether the reactive engine (v2) is worth building. This repo holds that layer so a reviewer reruns the measurement instead of trusting prose. It contains no exploit code.
 
+## Upstream ARTEX base and due diligence
+
+v1 wraps a pinned, self-built fork of ARTEX, the open-source multi-agent pentest tool. ARTEX's original repo was taken down after reported criminal misuse, so before adopting it we audited the live source for backdoors, confirmed the commit we pin includes the known security fix, and wrote down the residual risks the wrapper must contain. The verdict was no backdoor, safe to run only inside this containment boundary. The full record is in [docs/UPSTREAM-AUDIT.md](docs/UPSTREAM-AUDIT.md).
+
 ## Run it
 
 ```
