@@ -218,8 +218,11 @@ class FakeDocker:
     def __init__(self):
         self.calls, self.images = [], {}
         self.health = "healthy"
+        self.is_rootless = False
         self.artex_running_polls = 2
         self.bundle = b"-----BEGIN CERTIFICATE-----\nimage-root\n-----END CERTIFICATE-----\n"
+
+    def rootless(self): return self.is_rootless
 
     def image_id(self, ref):
         return self.images.get(ref, "sha256:img" if ref.startswith("artex-gate:") else None)
@@ -317,6 +320,15 @@ class Provisioning(ProvisionCase):
         self.assertEqual(second.engagement.spec_hash, first.engagement.spec_hash)
         self.assertEqual(self.docker.names().count("up"), 1)
         self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"})
+
+    def test_the_audit_writer_runs_as_the_operator_uid_except_under_a_rootless_daemon_where_that_uid_is_root(self):
+        import yaml
+        for rootless, want in ((False, f"{os.getuid()}:{os.getgid()}"), (True, "0:0")):
+            with self.subTest(rootless=rootless):
+                self.docker.is_rootless = rootless
+                self.provision()
+                compose = yaml.safe_load((self.home / "acme-2026-12/compose.yml").read_text())
+                self.assertEqual(compose["services"]["audit-writer"]["user"], want)
 
     def test_a_resolver_answer_on_the_never_list_or_the_egress_subnet_stops_provisioning_before_anything_starts(self):
         from compose.spec import egress_subnet

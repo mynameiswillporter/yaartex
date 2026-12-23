@@ -139,10 +139,11 @@ def provision(
         write_atomic(layout.bundles / name, extended.decode())
         bundle_sources[path] = name
 
+    uid, gid = (0, 0) if docker.rootless() else (os.getuid(), os.getgid())
     spec = build_stack_spec(
         plan, m.engagement_id, profile, layout, artex_image=ref, gate_image=ensure_gate_image(docker),
         bundle_sources=bundle_sources, console_bind=host.console_bind, upstream_ca=host.upstream_ca,
-        uid=os.getuid(), gid=os.getgid(), plain_env=plain_env,
+        uid=uid, gid=gid, plain_env=plain_env,
     )
     changed = _write_spec(layout, spec)
     write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())
