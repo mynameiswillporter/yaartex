@@ -59,7 +59,7 @@ class Docker:
         try:
             raw = self._docker("cp", f"{cid}:{path}", "-").stdout
         finally:
-            self._docker("rm", "-f", cid, check=False)
+            self._docker("rm", "-fv", cid, check=False)
         with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
             data = tar.extractfile(tar.getmembers()[0])
             if data is None:

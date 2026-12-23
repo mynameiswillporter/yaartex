@@ -260,6 +260,28 @@ class FakeDocker:
         return [c[0] for c in self.calls]
 
 
+class ImageCopy(unittest.TestCase):
+    def test_reading_a_file_out_of_an_image_removes_the_scratch_container_and_its_anonymous_volumes(self):
+        import io
+        import tarfile
+        from compose.effects import Docker
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            info = tarfile.TarInfo("bundle.pem")
+            info.size = 3
+            tar.addfile(info, io.BytesIO(b"pem"))
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd[1:])
+            out = {"create": b"cid\n", "cp": buf.getvalue()}.get(cmd[1], b"")
+            return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+        self.assertEqual(Docker(runner).copy_from_image("img", "/x/bundle.pem"), b"pem")
+        self.assertEqual(calls[-1], ["rm", "-fv", "cid"])
+
+
 class FakeResolver:
     def __init__(self):
         self.answers = {h: ips for h, ips in PINS.items()}
