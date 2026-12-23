@@ -1,0 +1,12 @@
+- template: enum-usernames
+  consumes: email                       # single fact type it runs against
+  match: all                            # all, or a predicate over match_attrs
+  measure: retrigger
+- template: idor-probe
+  consumes: endpoint
+  match: method == "GET"
+  measure: retrigger
+- template: cred-stuff
+  consumes: [email, login_endpoint]     # multi-fact: a tuple
+  match: all
+  measure: retrigger

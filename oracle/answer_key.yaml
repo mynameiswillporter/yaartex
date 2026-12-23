@@ -1,0 +1,6 @@
+vulns:                        # for recall
+  - { id: idor-orders, type: idor, location: "/api/orders/{id}" }
+surface:                      # for discovery
+  - app.acme.test
+  - api.acme.test
+  - 203.0.113.10:8080

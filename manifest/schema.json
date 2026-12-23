@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://artex.invalid/manifest.schema.json",
+  "title": "ARTEX engagement manifest (ROE as code)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "engagement", "scope", "intensity", "authorized", "plumbing", "measurement"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "engagement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "client", "time_box"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "client": {"type": "string", "minLength": 1},
+        "time_box": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["start", "end"],
+          "properties": {
+            "start": {"$ref": "#/$defs/rfc3339"},
+            "end": {"$ref": "#/$defs/rfc3339"}
+          }
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network", "app", "osint_sources"],
+      "properties": {
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow", "deny"],
+          "properties": {
+            "allow": {"$ref": "#/$defs/stringList"},
+            "deny": {"$ref": "#/$defs/stringList"}
+          }
+        },
+        "app": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["host", "path_deny", "method_deny"],
+            "properties": {
+              "host": {"type": "string", "minLength": 1},
+              "path_deny": {"$ref": "#/$defs/stringList"},
+              "method_deny": {"$ref": "#/$defs/stringList"}
+            }
+          }
+        },
+        "osint_sources": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/stringList"}
+        }
+      }
+    },
+    "intensity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["noise_ceiling", "coverage_mode", "destructive_allowed", "exploitation_depth"],
+      "properties": {
+        "noise_ceiling": {"type": "integer", "minimum": 0},
+        "coverage_mode": {"type": "boolean"},
+        "destructive_allowed": {"type": "boolean"},
+        "exploitation_depth": {"enum": ["confirm", "characterize", "full"]}
+      }
+    },
+    "authorized": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["barred_techniques", "real_pii_exfiltration", "proof"],
+      "properties": {
+        "barred_techniques": {"$ref": "#/$defs/stringList"},
+        "real_pii_exfiltration": {"type": "boolean"},
+        "proof": {"enum": ["synthetic", "minimal"]}
+      }
+    },
+    "plumbing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artex_image", "llm_endpoint", "budgets", "audit_sink"],
+      "properties": {
+        "artex_image": {"type": "string", "pattern": "^sha256:"},
+        "llm_endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["url", "data_terms"],
+          "properties": {
+            "url": {"type": "string", "pattern": "^https://"},
+            "data_terms": {"type": "string", "minLength": 1}
+          }
+        },
+        "budgets": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tokens", "wall_clock_h", "spend_usd"],
+          "properties": {
+            "tokens": {"type": "integer", "minimum": 0},
+            "wall_clock_h": {"type": "number", "exclusiveMinimum": 0},
+            "spend_usd": {"type": "number", "minimum": 0}
+          }
+        },
+        "audit_sink": {"type": "string", "pattern": "^[a-z0-9]+://"}
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_count", "thresholds"],
+      "properties": {
+        "run_count": {"type": "integer", "minimum": 1},
+        "thresholds": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["retrigger_miss_max", "recall_min", "variance_max"],
+          "properties": {
+            "retrigger_miss_max": {"type": "number", "minimum": 0, "maximum": 1},
+            "recall_min": {"type": "number", "minimum": 0, "maximum": 1},
+            "variance_max": {"type": "number", "minimum": 0}
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stringList": {"type": "array", "items": {"type": "string"}},
+    "rfc3339": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"
+    }
+  }
+}

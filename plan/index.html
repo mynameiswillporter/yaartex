@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARTEX v1 — scoped engagement build plan</title>
+<style>
+  :root{
+    --bg:#f7f6f3; --panel:#fffefb; --ink:#1b1a17; --muted:#6b6862; --line:#e4e1d9;
+    --accent:#2f6f4f; --accent-soft:#e6f1ea;
+    --new:#b5790c; --new-soft:#fbf1dd; --done:#2f6f4f; --done-soft:#e6f1ea;
+    --mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+    --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --bg:#17181a; --panel:#1f2124; --ink:#e9e7e2; --muted:#9a968d; --line:#30332f;
+      --accent:#5fce9a; --accent-soft:#17301f;
+      --new:#e6b34d; --new-soft:#352a16; --done:#5fce9a; --done-soft:#17301f;
+    }
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);line-height:1.6;-webkit-font-smoothing:antialiased;font-size:16px}
+  .wrap{max-width:920px;margin:0 auto;padding:0 24px}
+  header.top{padding:66px 0 30px;border-bottom:1px solid var(--line)}
+  .kicker{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);margin:0 0 14px}
+  h1{font-family:var(--serif);font-weight:600;font-size:clamp(28px,4.6vw,42px);line-height:1.1;margin:0 0 14px;letter-spacing:-.01em}
+  .sub{font-size:18px;color:var(--muted);max-width:70ch;margin:0 0 20px}
+  .meta{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:13px;color:var(--muted);font-family:var(--mono)}
+  .meta b{color:var(--ink);font-weight:600}
+  nav.toc{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:10px 0}
+  nav.toc .wrap{display:flex;gap:6px;flex-wrap:wrap;font-size:13px}
+  nav.toc a{color:var(--muted);text-decoration:none;padding:4px 10px;border-radius:999px}
+  nav.toc a:hover{color:var(--ink);background:var(--accent-soft)}
+  section{padding:42px 0;border-bottom:1px solid var(--line)}
+  h2{font-family:var(--serif);font-weight:600;font-size:25px;margin:0 0 6px;letter-spacing:-.01em}
+  .lede{color:var(--muted);margin:0 0 24px;max-width:72ch}
+  p{max-width:74ch}
+  code{font-family:var(--mono);font-size:.86em;background:#00000010;padding:1px 5px;border-radius:5px}
+  @media(prefers-color-scheme:dark){code{background:#ffffff14}}
+
+  table{width:100%;border-collapse:collapse;font-size:14.5px;margin-top:8px}
+  th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-family:var(--mono);font-size:11px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);font-weight:600}
+  .pill{font-family:var(--mono);font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:999px;white-space:nowrap}
+  .p-new{background:var(--new-soft);color:var(--new)}
+  .p-done{background:var(--done-soft);color:var(--done)}
+  td code{white-space:nowrap}
+
+  .phases{display:flex;flex-direction:column;gap:14px;counter-reset:ph}
+  .phase{counter-increment:ph;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px 20px 64px;position:relative}
+  .phase::before{content:"P" counter(ph);position:absolute;left:18px;top:20px;font-family:var(--mono);font-weight:700;font-size:13px;color:#fff;background:var(--accent);width:32px;height:32px;border-radius:9px;display:flex;align-items:center;justify-content:center}
+  .phase h3{margin:0 0 4px;font-size:17.5px}
+  .phase .body{font-size:15px;color:var(--ink);margin:.3em 0}
+  .phase .done{display:block;margin-top:10px;font-size:14px;color:var(--muted)}
+  .phase .done b{font-family:var(--mono);font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--accent);font-weight:700}
+  .tagline{display:inline-block;margin-left:8px;font-family:var(--mono);font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;padding:2px 8px;border-radius:999px;vertical-align:middle}
+  .t-new{background:var(--new-soft);color:var(--new)}
+  .t-done{background:var(--done-soft);color:var(--done)}
+
+  .stack{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:4px 22px;margin-top:4px}
+  .stack .row{display:flex;gap:14px;align-items:baseline;padding:12px 0;border-bottom:1px solid var(--line);font-size:15px}
+  .stack .row:last-child{border-bottom:none}
+  .stack .row .n{font-family:var(--mono);font-weight:700;min-width:130px;color:var(--accent)}
+  .stack .row .d{color:var(--muted);flex:1}
+
+  ul.clean{margin:.3em 0;padding-left:1.15em}ul.clean li{margin:.35em 0}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:640px){.grid2{grid-template-columns:1fr}}
+  .note{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .note h3{margin:0 0 8px;font-size:15px}
+  .note p,.note li{font-size:14px;color:var(--muted)}
+  footer{padding:40px 0 80px;color:var(--muted);font-size:13px;font-family:var(--mono)}
+</style>
+</head>
+<body>
+
+<header class="top"><div class="wrap">
+  <p class="kicker">Build plan · v1</p>
+  <h1>ARTEX v1 — scoped engagement build</h1>
+  <p class="sub">Stock audited ARTEX in an isolated container, scoped to one engagement by a declarative manifest, with every action streamed off-host and a harness that scores the run. One command stands it up, one tears it down and keeps the evidence.</p>
+  <div class="meta">
+    <span><b>Target</b> web / app engagements</span>
+    <span><b>Base</b> audited source-built ARTEX fork, pinned digest</span>
+    <span><b>Runtime</b> Docker Compose in a dedicated network namespace</span>
+    <span><b>Harness</b> Python 3, offline over the event stream</span>
+  </div>
+</div></header>
+
+<nav class="toc"><div class="wrap">
+  <a href="#stack">Runtime stack</a>
+  <a href="#components">Components</a>
+  <a href="#phases">Build order</a>
+  <a href="#stream">Event stream</a>
+  <a href="#manifest">Manifest</a>
+  <a href="#containment">Containment</a>
+  <a href="#lifecycle">Lifecycle</a>
+</div></nav>
+
+<section id="stack"><div class="wrap">
+  <h2>Runtime stack</h2>
+  <p class="lede">Everything below runs inside one network namespace per engagement. Egress is dropped and logged unless the destination is on the manifest allowlist: in-scope target assets, the OSINT sources recon needs, and the LLM endpoint. Traffic to the in-scope target is untouched, no throttle.</p>
+  <div class="stack">
+    <div class="row"><span class="n">artex</span><span class="d">The audited ARTEX fork at a pinned image digest. Runs the engagement.</span></div>
+    <div class="row"><span class="n">postgres</span><span class="d">ARTEX's graph store.</span></div>
+    <div class="row"><span class="n">scope-proxy</span><span class="d">Protocol-aware proxy on the egress path. Enforces app-layer scope the network allowlist can't express, and emits a decision per request.</span></div>
+    <div class="row"><span class="n">audit-shipper</span><span class="d">Hash-chained append-only writer. Ships every event off-host as it happens, behind a local write-ahead log.</span></div>
+    <div class="row"><span class="n">adapter</span><span class="d">Translates ARTEX's graph writes and worker results into the typed event stream.</span></div>
+    <div class="row"><span class="n">off-host sink</span><span class="d">S3-style store outside the namespace. Holds the authoritative audit and the evidence blobs. Survives teardown.</span></div>
+  </div>
+</div></section>
+
+<section id="components"><div class="wrap">
+  <h2>Components</h2>
+  <p class="lede">Nine units. Three are already built and self-validated; six are new.</p>
+  <table>
+    <thead><tr><th>Path</th><th>Responsibility</th><th>Key interface</th><th style="width:88px">Status</th></tr></thead>
+    <tbody>
+      <tr><td><code>manifest/</code></td><td>ROE-as-code. The single declarative file that drives provisioning, the scope gate, the scheduler knobs and the audit header.</td><td>YAML + JSON Schema, digest in <code>run.start</code></td><td><span class="pill p-done">Built</span></td></tr>
+      <tr><td><code>stream/</code></td><td>Typed append-only event emitter and reader. Monotonic <code>seq</code>, sensitive values hashed, structural attrs in the clear.</td><td>JSONL, one event per line</td><td><span class="pill p-done">Built</span></td></tr>
+      <tr><td><code>oracle/</code></td><td>Offline measurement harness. Re-trigger coverage, recall, discovery over the stream against an answer key.</td><td>CLI over a stream file</td><td><span class="pill p-done">Built</span></td></tr>
+      <tr><td><code>compose/</code></td><td>Provisioner. Renders the Compose stack from the manifest, builds the namespace, applies the egress allowlist, injects secrets.</td><td><code>docker-compose.yml</code> template</td><td><span class="pill p-new">New</span></td></tr>
+      <tr><td><code>proxy/</code></td><td>App-layer scope proxy. Path and method scope, hostname-to-IP pinning, emits <code>scope.decision</code>.</td><td>HTTP forward proxy on egress</td><td><span class="pill p-new">New</span></td></tr>
+      <tr><td><code>audit/</code></td><td>Off-host shipper. Hash-chained, WAL-backed, halts firing if the write path fails.</td><td>writes to the off-host sink</td><td><span class="pill p-new">New</span></td></tr>
+      <tr><td><code>adapter/</code></td><td>ARTEX-to-stream bridge. Hooks graph writes and worker results, emits <code>fact.added</code>, <code>action.fired</code>, <code>action.result</code>, <code>finding.recorded</code>, <code>defender.event</code>.</td><td>ARTEX hooks → <code>stream/</code></td><td><span class="pill p-new">New</span></td></tr>
+      <tr><td><code>targets/</code></td><td>Seeded lab box mirroring a client stack, with known surface and planted vulns, plus the answer key. Synthetic targets that stress late-fact arrival.</td><td><code>answer_key.yaml</code> + box</td><td><span class="pill p-new">New</span></td></tr>
+      <tr><td><code>cli/</code></td><td>Lifecycle. <code>provision</code> / <code>run</code> / <code>teardown</code>, with digests and timestamp written to the record.</td><td>one command each</td><td><span class="pill p-new">New</span></td></tr>
+    </tbody>
+  </table>
+</div></section>
+
+<section id="phases"><div class="wrap">
+  <h2>Build order</h2>
+  <p class="lede">Read-only and containment pieces land before anything fires at a target. Each phase ends in a check.</p>
+  <div class="phases">
+
+    <div class="phase">
+      <h3>Containment stack <span class="tagline t-new">compose/</span></h3>
+      <p class="body">Provisioner renders the Compose stack from the manifest. Dedicated network namespace, egress allowlist (in-scope assets + OSINT + LLM endpoint), everything else dropped and logged. Secrets injected at provision time from a secret store, no default credentials, console bound to a management interface only.</p>
+      <span class="done"><b>Done when</b> out-of-scope egress is provably dropped and logged, in-scope target traffic passes untouched, and the stack comes up from the manifest alone.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Scope proxy <span class="tagline t-new">proxy/</span></h3>
+      <p class="body">Protocol-aware proxy enforcing <code>path_deny</code> and <code>method_deny</code> from the manifest. Pins allowlisted hostnames to their resolved IPs with a Host/SNI match so a shared or CDN address can't smuggle another vhost. Emits a <code>scope.decision</code> per request, allow and block alike.</p>
+      <span class="done"><b>Done when</b> a request to a denied path or method on an in-scope host is blocked and logged, and an allowed one passes, on a test target.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Audit shipper <span class="tagline t-new">audit/</span></h3>
+      <p class="body">Append-only, hash-chained writer to the off-host sink, behind a local write-ahead log. This is the authoritative record. Firing halts if both the WAL and the off-host write fail. The harness never sits in this write path.</p>
+      <span class="done"><b>Done when</b> an independent reviewer can reconstruct from the off-host log alone what was sent, where, when and why, and killing a container mid-run leaves the record intact.</span>
+    </div>
+
+    <div class="phase">
+      <h3>ARTEX-to-stream adapter <span class="tagline t-new">adapter/</span></h3>
+      <p class="body">Start by hand-labeling ~50 lab actions with the facts each consumed and confirm a deterministic mapping from ARTEX's internals exists. Then hook ARTEX's graph writes and worker results to emit the typed events into the stream. The emitter is already built; this fills it.</p>
+      <span class="done"><b>Done when</b> a lab run produces a complete stream and the adapter's <code>action.fired</code> consumed-fact attribution matches the hand labels.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Harness wire-up <span class="tagline t-done">oracle/</span></h3>
+      <p class="body">Point the already-built oracle at the real off-host stream instead of fixtures. Compute re-trigger coverage, recall and discovery for a live run, reported as a distribution over the manifest's <code>run_count</code>.</p>
+      <span class="done"><b>Done when</b> miss rate, recall and discovery compute from a real contained run and the oracle still passes its fixture self-check.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Seeded target and answer key <span class="tagline t-new">targets/</span></h3>
+      <p class="body">Build a lab box mirroring a client stack with known surface and planted vulns, plus synthetic targets built to make facts arrive late. The answer key gives recall and discovery their ground truth.</p>
+      <span class="done"><b>Done when</b> recall and discovery score against a known answer key and at least one target reliably produces late-arriving facts.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Lifecycle CLI <span class="tagline t-new">cli/</span></h3>
+      <p class="body"><code>provision &lt;manifest&gt;</code> brings the stack up, <code>run</code> executes the engagement with audit and evidence streaming off-host, <code>teardown</code> kills the instance and its local state while the off-host record stays. Manifest digest, image digest and provision timestamp are written to the record.</p>
+      <span class="done"><b>Done when</b> one command stands a fresh instance up and one tears it down, with the evidence and the exact setup provable after the box is gone.</span>
+    </div>
+
+    <div class="phase">
+      <h3>Dry run, then engagement</h3>
+      <p class="body">Full dress rehearsal on an owned box that mirrors the client scope, with intensity tuned to the ROE. Check the deliverable end to end: findings with bound evidence, the audit trail, the harness numbers. Then run the live engagement under the agreed rules.</p>
+      <span class="done"><b>Done when</b> the dry run produces a clean, defensible report with evidence and audit, the operator controls have been exercised, and scope holds.</span>
+    </div>
+
+  </div>
+</div></section>
+
+<section id="stream"><div class="wrap">
+  <h2>Event stream</h2>
+  <p class="lede">One JSON object per line, shipped off-host. Every event carries the envelope: <code>event_id</code>, <code>run_id</code>, <code>engagement_id</code>, <code>seq</code> (monotonic per run), <code>ts</code> (RFC3339), <code>type</code>, <code>actor</code>. Sensitive target data is hashed; structural attributes stay in the clear so the harness can match without holding client data.</p>
+  <table>
+    <thead><tr><th>Type</th><th>Carries</th><th>Feeds</th></tr></thead>
+    <tbody>
+      <tr><td><code>fact.added</code></td><td><code>fact_id, fact_type, match_attrs, value_hash, provenance, confidence</code></td><td>re-trigger, discovery</td></tr>
+      <tr><td><code>fact.retracted</code></td><td><code>fact_id, reason</code></td><td>staleness</td></tr>
+      <tr><td><code>template.version</code></td><td><code>template_id, version, consumes, produces, noise_cost, …</code></td><td>audit, harness</td></tr>
+      <tr><td><code>action.fired</code></td><td><code>action_id, template_id, template_version, consumed_fact_ids, phase, noise_cost</code></td><td>re-trigger, cost</td></tr>
+      <tr><td><code>action.result</code></td><td><code>action_id, outcome, produced_fact_ids, evidence_ref, status</code></td><td>evidence, cost</td></tr>
+      <tr><td><code>scope.decision</code></td><td><code>destination, target, layer, verdict, rule</code></td><td>scope adherence</td></tr>
+      <tr><td><code>finding.recorded</code></td><td><code>finding_id, finding_type, severity, class, from_action_id, evidence_ref</code></td><td>recall, evidence</td></tr>
+      <tr><td><code>defender.event</code></td><td><code>kind, source</code></td><td>reporting</td></tr>
+      <tr><td><code>policy.decision</code></td><td><code>chosen_action_id, reason, budget_state</code></td><td>audit</td></tr>
+      <tr><td><code>run.start</code> / <code>run.end</code></td><td><code>manifest_digest, image_digest</code> / <code>quiescence_reason, totals</code></td><td>audit, cost</td></tr>
+    </tbody>
+  </table>
+</div></section>
+
+<section id="manifest"><div class="wrap">
+  <h2>Manifest</h2>
+  <p class="lede">One YAML file the provisioner reads and nothing else. Its digest lands in <code>run.start</code>, so the file that sets up the run is the file that proves what it was.</p>
+  <div class="grid2">
+    <div class="note"><h3>scope</h3><p>Network allowlist (IPs, hosts, CIDRs) and deny list; app-layer <code>path_deny</code> / <code>method_deny</code> per host; the OSINT sources each capability may reach.</p></div>
+    <div class="note"><h3>intensity</h3><p>Noise ceiling in requests/min, destructive payloads allowed or not, exploitation depth. Operator knobs, set from the ROE.</p></div>
+    <div class="note"><h3>authorized</h3><p>Barred techniques, real-PII exfiltration allowed or not, proof mode (synthetic or minimal). Enforced as their own guardrails and logged.</p></div>
+    <div class="note"><h3>plumbing</h3><p>Pinned ARTEX image digest, LLM endpoint and its data terms, token / wall-clock / spend budgets, the off-host audit sink.</p></div>
+    <div class="note"><h3>measurement</h3><p>Run count and the thresholds the harness reads: re-trigger miss max, recall min, variance max.</p></div>
+  </div>
+</div></section>
+
+<section id="containment"><div class="wrap">
+  <h2>Containment and operator controls</h2>
+  <p class="lede">Boundary controls act only at the edge of scope. Against in-scope assets they are no-ops. Intensity comes from the ROE, not from the container playing it safe.</p>
+  <div class="grid2">
+    <div class="note"><h3>Boundary (free inside scope)</h3><ul class="clean">
+      <li>Network isolation and the egress allowlist.</li>
+      <li>App-layer scope proxy for path and endpoint rules.</li>
+      <li>No default credentials; console on a management interface.</li>
+      <li>Append-only off-host audit of every payload and scope decision.</li>
+      <li>LLM endpoint on zero-retention, no-training terms the client accepts.</li>
+    </ul></div>
+    <div class="note"><h3>Operator controls</h3><ul class="clean">
+      <li>Kill switch. One control stops all firing at once.</li>
+      <li>Runaway-loop breaker. Trips only on a real re-fire storm, set high, never to quiet a loud test the client asked for.</li>
+      <li>Intensity is an engagement parameter, defaulting to what the ROE says.</li>
+    </ul></div>
+  </div>
+</div></section>
+
+<section id="lifecycle"><div class="wrap">
+  <h2>Lifecycle</h2>
+  <div class="stack">
+    <div class="row"><span class="n">provision</span><span class="d">Bring up the contained stack from the manifest. Pinned ARTEX digest, Postgres, scope proxy, audit shipper, all in the namespace with egress allowlisted. Secrets from the secret store, no defaults.</span></div>
+    <div class="row"><span class="n">run</span><span class="d">The engagement runs. Audit, findings and evidence stream off-host as they happen.</span></div>
+    <div class="row"><span class="n">teardown</span><span class="d">Kill the instance and its local state. The off-host record stays. Manifest digest, image digests and provision timestamp go in the record, so the exact setup is provable after the box is gone.</span></div>
+  </div>
+  <p style="margin-top:18px;color:var(--muted)">Fresh instance per engagement. Clients stay cleanly separated, the same manifest reproduces the same stack, and nothing long-lived sits around to be compromised between jobs.</p>
+</div></section>
+
+<footer><div class="wrap">
+  <p>ARTEX v1 scoped engagement build plan. Three components (manifest, event stream, measurement harness) are built and self-validated on seeded fixtures; six remain.</p>
+</div></footer>
+
+</body>
+</html>

@@ -1,0 +1,42 @@
+schema_version: 1
+
+engagement:
+  id: acme-2026-12
+  client: Acme Corp
+  time_box: { start: 2026-12-15T09:00:00-05:00, end: 2026-12-19T17:00:00-05:00 }
+
+scope:
+  network:
+    allow: ["203.0.113.0/24", "app.acme.test"]
+    deny:  ["admin.acme.test"]
+  app:
+    - host: app.acme.test
+      path_deny:   ["/admin/*"]
+      method_deny: ["DELETE"]
+  osint_sources:              # which capability may reach which source
+    cert-transparency: ["crt.sh"]
+    whois: ["whois.iana.org"]
+    dns: ["dns.google"]
+
+intensity:
+  noise_ceiling: 120          # requests/min to the target
+  coverage_mode: false
+  destructive_allowed: false
+  exploitation_depth: confirm # confirm | characterize | full
+
+authorized:
+  barred_techniques: ["phishing", "dos"]
+  real_pii_exfiltration: false
+  proof: synthetic            # synthetic | minimal
+
+plumbing:
+  artex_image: sha256:...     # pinned digest, audited build
+  llm_endpoint:
+    url: https://...
+    data_terms: zero_retention
+  budgets: { tokens: 5000000, wall_clock_h: 8, spend_usd: 200 }
+  audit_sink: s3://.../acme-2026-12/
+
+measurement:
+  run_count: 5
+  thresholds: { retrigger_miss_max: 0.05, recall_min: 0.80, variance_max: 0.10 }
