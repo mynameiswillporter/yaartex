@@ -114,6 +114,8 @@ services:
     - postgres
     - -c
     - listen_addresses=127.0.0.1
+    - -c
+    - hba_file=/etc/artex-postgres/pg_hba.conf
     network_mode: service:gate
     env_file:
     - /srv/artex/acme-2026-12/secrets/postgres.env
@@ -134,6 +136,10 @@ services:
     - type: bind
       source: /srv/artex/acme-2026-12/config/pg-init-app-role.sh
       target: /docker-entrypoint-initdb.d/pg-init-app-role.sh
+      read_only: true
+    - type: bind
+      source: /srv/artex/acme-2026-12/config/pg_hba.conf
+      target: /etc/artex-postgres/pg_hba.conf
       read_only: true
     healthcheck:
       test:

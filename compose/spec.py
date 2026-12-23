@@ -25,6 +25,8 @@ UPSTREAM_CA_IN_GATE = Path("/etc/artex-upstream-ca.pem")
 SOCKET_DIR = Path("/run/audit")
 PG_INIT_NAME = "pg-init-app-role.sh"
 PG_INIT_IN_IMAGE = Path("/docker-entrypoint-initdb.d") / PG_INIT_NAME
+PG_HBA_NAME = "pg_hba.conf"
+PG_HBA_IN_IMAGE = Path("/etc/artex-postgres") / PG_HBA_NAME
 
 
 class RenderError(ValueError):
@@ -62,6 +64,7 @@ class StackSpec:
     deny_all_nft: str
     ulogd_conf: str
     pg_init: str
+    pg_hba: str
 
     @property
     def files(self) -> dict[str, str]:
@@ -72,6 +75,7 @@ class StackSpec:
             "deny-all.nft": self.deny_all_nft,
             "ulogd.conf": self.ulogd_conf,
             PG_INIT_NAME: self.pg_init,
+            PG_HBA_NAME: self.pg_hba,
         }
 
     @property
@@ -202,6 +206,15 @@ def render_pg_init() -> str:
     ])
 
 
+def render_pg_hba() -> str:
+    """The image's entrypoint skips initdb once PG_VERSION exists, so POSTGRES_INITDB_ARGS never reaches an old volume."""
+    return "\n".join([
+        "local all all scram-sha-256",
+        "host all all 127.0.0.1/32 scram-sha-256",
+        "",
+    ])
+
+
 def render_ulogd_conf(log_path: str = "/run/gate/netlog.jsonl") -> str:
     """Stack body only. The gate prepends `plugin=` lines for whatever directory the image installed ulogd's plugins in."""
     return "\n".join([
@@ -310,14 +323,18 @@ def render_compose(
             },
             "postgres": {
                 "image": profile.postgres_image,
-                "command": ["postgres", "-c", "listen_addresses=127.0.0.1"],
+                "command": ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", f"hba_file={PG_HBA_IN_IMAGE}"],
                 "network_mode": "service:gate",
                 "env_file": [str(layout.secrets / "postgres.env")],
                 "environment": {"POSTGRES_INITDB_ARGS": "--auth-host=scram-sha-256 --auth-local=scram-sha-256"},
                 "cap_drop": ["ALL"],
                 "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
                 "security_opt": ["no-new-privileges:true"],
-                "volumes": ["pgdata:/var/lib/postgresql/data", _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE)],
+                "volumes": [
+                    "pgdata:/var/lib/postgresql/data",
+                    _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE),
+                    _bind(layout.config / PG_HBA_NAME, PG_HBA_IN_IMAGE),
+                ],
                 "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-q"], "interval": "5s", "timeout": "3s", "retries": 12},
                 "depends_on": {"gate": {"condition": "service_healthy"}},
                 "restart": "no",
@@ -372,4 +389,5 @@ def build_stack_spec(
         deny_all_nft=render_deny_all(),
         ulogd_conf=render_ulogd_conf(),
         pg_init=render_pg_init(),
+        pg_hba=render_pg_hba(),
     )

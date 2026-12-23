@@ -128,6 +128,16 @@ class RenderedFiles(unittest.TestCase):
         self.assertIn("NOCREATEROLE", init)
         self.assertNotIn("artex_admin", init)
 
+    def test_postgres_authenticates_from_a_scram_only_file_whatever_the_volume_holds(self):
+        import yaml
+        spec = fixed_spec()
+        pg = yaml.safe_load(spec.compose_yaml)["services"]["postgres"]
+        hba = next(v for v in pg["volumes"] if isinstance(v, dict) and v["source"].endswith("/pg_hba.conf"))
+        self.assertTrue(hba["read_only"])
+        self.assertEqual(pg["command"][-2:], ["-c", f"hba_file={hba['target']}"])
+        rules = [l.split() for l in spec.files["pg_hba.conf"].splitlines()]
+        self.assertEqual(rules, [["local", "all", "all", "scram-sha-256"], ["host", "all", "all", "127.0.0.1/32", "scram-sha-256"]])
+
     def test_a_rule_id_too_long_for_nflog_is_refused_not_truncated(self):
         from manifest.load import parse
         from scope.compile import compile_plan
