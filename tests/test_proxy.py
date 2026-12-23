@@ -24,7 +24,7 @@ from proxy.gate import PlanError, load_plan, parse_netlog_line  # noqa: E402
 from scope.compile import compile_plan  # noqa: E402
 from scope.model import ClientKind, Hostname  # noqa: E402
 from scope.never import NEVER_NETS  # noqa: E402
-from tests.support import PINS, concrete_manifest, example_plan  # noqa: E402
+from tests.support import GOLDEN, PINS, concrete_manifest, example_plan  # noqa: E402
 
 LOCAL = IP("127.0.0.1")
 APP = Hostname("app.acme.test")
@@ -602,6 +602,15 @@ class GateBits(unittest.TestCase):
         self.assertEqual((allow.verdict.value, allow.target.value, allow.destination), ("allow", "target", "203.0.113.9:53/udp"))
         for junk in ("", "not json", '{"oob.prefix": "X:allow:r"}', '{"oob.prefix": "S:maybe:r", "ip.daddr": "1.1.1.1"}'):
             self.assertIsNone(parse_netlog_line(junk))
+
+    def test_real_ulogd_records_become_network_decisions(self):
+        """Records captured from ulogd 2.0.8 in the gate image, one per protocol and rule."""
+        lines = (GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()
+        got = [(d.destination, d.rule.render()) for d in map(parse_netlog_line, lines)]
+        self.assertEqual(got, [
+            ("198.51.100.7:80/tcp", "builtin:default_drop"), ("198.51.100.10:9999/udp", "builtin:udp_drop"),
+            ("198.51.100.7/icmp", "builtin:default_drop"), ("169.254.169.254:80/tcp", "builtin:never_list"),
+        ])
 
     def test_netlog_accepts_integer_addresses_and_string_forms(self):
         for key, value in (("ip.daddr", 3325256711), ("ip.daddr.str", "198.51.100.7")):

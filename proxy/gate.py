@@ -53,16 +53,17 @@ def _first(rec: dict, *keys: str):
 
 
 def parse_netlog_line(line: str) -> Decision | None:
-    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Address fields are
-    accepted as dotted strings or as integers, since ulogd's JSON output has differed on that."""
+    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Ulogd 2.0.8 as packaged by
+    Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport` forms are kept for builds
+    that use them, with the address as a string or an integer."""
     try:
         rec = json.loads(line)
         marker, verdict, rule = rec["oob.prefix"].strip().split(":", 2)
-        addr = _first(rec, "ip.daddr", "ip.daddr.str")
+        addr = _first(rec, "dest_ip", "ip.daddr", "ip.daddr.str")
         addr = str(IPv4Address(addr)) if isinstance(addr, int) else str(IPv4Address(str(addr)))
         proto_no = int(rec.get("ip.protocol", 0))
         proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(proto_no, str(proto_no))
-        port = rec.get("tcp.dport", rec.get("udp.dport", 0))
+        port = rec.get("dest_port", rec.get("tcp.dport", rec.get("udp.dport", 0)))
         dest = f"{addr}:{port}/{proto}" if port else f"{addr}/{proto}"
         if marker != "S":
             return None
