@@ -14,7 +14,7 @@ from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from audit.protocol import (
     CLOSE_RUN, MAX_FRAME, OPEN_RUN, PING, ProducerGrant, ProtocolError, RUN_TYPES, SUBMIT, decode, encode, grants,
@@ -82,17 +82,17 @@ class SequencedWriter:
         self._emitter = Emitter(self._sink, self.engagement_id)
         self._totals = Counter()
         self.state = RunState.OPEN
-        return self._emit("run.start", "system", manifest_digest=manifest_digest, image_digest=image_digest)
+        return self._emit("run.start", "system", {"manifest_digest": manifest_digest, "image_digest": image_digest})
 
     def close_run(self, reason: str) -> dict:
         if self.state is not RunState.OPEN:
             raise ProtocolError("no open run")
         totals = {"events": sum(self._totals.values()), "by_type": dict(sorted(self._totals.items()))}
-        event = self._emit("run.end", "system", quiescence_reason=reason, totals=totals)
+        event = self._emit("run.end", "system", {"quiescence_reason": reason, "totals": totals})
         self.state = RunState.CLOSED
         return event
 
-    def _emit(self, type: str, actor: str, **fields: object) -> dict:
+    def _emit(self, type: str, actor: str, fields: Mapping[str, object]) -> dict:
         assert self._emitter is not None
         try:
             event = self._emitter.emit(type, actor, **fields)
@@ -125,7 +125,10 @@ class SequencedWriter:
                 raise ProtocolError(f"{p.grant.name} may not submit {etype!r} as {actor!r}")
             if self.state is not RunState.OPEN:
                 raise ProtocolError(f"no open run (state {self.state.value})")
-            return {"ok": True, "event": self._emit(etype, actor, **p.frame["fields"])}
+            fields = p.frame["fields"]
+            if not isinstance(fields, dict):
+                raise ProtocolError("fields must be an object")
+            return {"ok": True, "event": self._emit(etype, actor, fields)}
         except WriterFailed as exc:
             return {"ok": False, "error": f"writer failed: {exc}"}
         except (ProtocolError, EventError, KeyError, TypeError) as exc:
@@ -150,7 +153,7 @@ class SequencedWriter:
                 if self.state is not RunState.FAILED:
                     try:
                         self._sink.commit()
-                    except OSError:
+                    except Exception:
                         self.state = RunState.FAILED
                 if self.state is RunState.FAILED:
                     acks = [{"ok": False, "error": "writer failed: events in this batch are not durable"}] * len(batch)

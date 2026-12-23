@@ -9,9 +9,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from audit.client import AuditUnavailable, EventClient  # noqa: E402
-from audit.protocol import EventDraft, ProtocolError, grants  # noqa: E402
+from audit.protocol import ADAPTER_ACTORS, EventDraft, ProtocolError, grants  # noqa: E402
 from audit.writer import FsyncSink, SequencedWriter, WriterFailed  # noqa: E402
-from stream.events import ENVELOPE, EVENT_FIELDS, read_events  # noqa: E402
+from stream.events import ACTORS, ENVELOPE, EVENT_FIELDS, read_events  # noqa: E402
 from tests.support import ROOT  # noqa: E402
 
 DIGEST = "sha256:" + "11" * 32
@@ -108,7 +108,7 @@ class RoundTrip(WriterCase):
 class Authority(WriterCase):
     async def test_grants_restrict_producer_type_and_actor(self):
         await self.supervisor.open_run(DIGEST, IMAGE)
-        fact = EventDraft("fact.retracted", "system", {"fact_id": "f1", "reason": "r"})
+        fact = EventDraft("fact.retracted", "agent", {"fact_id": "f1", "reason": "r"})
         with self.assertRaises(AuditUnavailable):
             await self.proxy.submit(fact)
         await self.adapter.submit(fact)
@@ -116,6 +116,17 @@ class Authority(WriterCase):
             await self.adapter.submit(decision())
         with self.assertRaises(AuditUnavailable):
             await self.proxy.submit(EventDraft("scope.decision", "agent", DECISION))
+
+    async def test_the_adapter_cannot_stamp_operator_or_system_on_any_type(self):
+        await self.supervisor.open_run(DIGEST, IMAGE)
+        for etype, actors in ADAPTER_ACTORS.items():
+            for actor in sorted(ACTORS - actors):
+                with self.subTest(etype=etype, actor=actor):
+                    with self.assertRaisesRegex(AuditUnavailable, "may not submit"):
+                        await self.adapter._call({"op": "submit", "type": etype, "actor": actor, "fields": dict.fromkeys(EVENT_FIELDS[etype], "x")})
+        for etype, actors in ADAPTER_ACTORS.items():
+            self.assertFalse({"operator", "system"} & actors, etype)
+        self.assertEqual(self.stream()[-1]["type"], "run.start")
 
     async def test_only_the_supervisor_controls_the_run_and_run_events_are_not_submittable(self):
         with self.assertRaises(AuditUnavailable):
@@ -151,6 +162,21 @@ class Authority(WriterCase):
                     await self.proxy._call(frame)
         self.assertEqual((await self.proxy.submit(decision())).seq, 2)
         self.assertEqual([e["seq"] for e in self.stream()], [1, 2])
+
+    async def test_a_field_named_like_an_argument_is_an_error_ack_and_not_a_crash(self):
+        await self.supervisor.open_run(DIGEST, IMAGE)
+        for name in ("type", "actor", "self"):
+            frame = {"op": "submit", "type": "scope.decision", "actor": "system", "fields": {**DECISION, name: "x"}}
+            with self.subTest(name):
+                with self.assertRaisesRegex(AuditUnavailable, "EventError"):
+                    await self.proxy._call(frame)
+        self.assertEqual((await self.proxy.submit(decision())).seq, 2)
+
+    async def test_a_non_serializable_field_raises_audit_unavailable_not_typeerror(self):
+        await self.supervisor.open_run(DIGEST, IMAGE)
+        with self.assertRaises(AuditUnavailable):
+            await self.adapter.submit(EventDraft("defender.event", "agent", {"kind": "waf_block", "source": b"raw"}))
+        self.assertEqual((await self.adapter.submit(EventDraft("defender.event", "agent", {"kind": "waf_block", "source": "ok"}))).seq, 2)
 
     async def test_malformed_frames_do_not_stop_the_writer(self):
         await self.supervisor.open_run(DIGEST, IMAGE)
@@ -218,6 +244,24 @@ class FsyncFailure(WriterCase):
             await self.supervisor.open_run(DIGEST, IMAGE)
         with self.assertRaises(WriterFailed):
             await self.task
+
+
+class FailingCommitAnyError(FsyncSink):
+    def commit(self):
+        raise RuntimeError("not an OSError")
+
+
+class AnyCommitFailure(WriterCase):
+    sink_cls = FailingCommitAnyError
+
+    async def test_a_non_oserror_commit_failure_fails_the_writer_and_refuses_later_submits(self):
+        with self.assertRaises(AuditUnavailable):
+            await self.supervisor.open_run(DIGEST, IMAGE)
+        with self.assertRaises(WriterFailed):
+            await self.task
+        self.assertEqual(self.writer.state.value, "failed")
+        with self.assertRaises(AuditUnavailable):
+            await self.proxy.submit(decision())
 
 
 class NoWriter(unittest.IsolatedAsyncioTestCase):

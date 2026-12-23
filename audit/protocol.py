@@ -11,6 +11,17 @@ from stream.events import ACTORS, ENVELOPE, EVENT_FIELDS
 MAX_FRAME = 1 << 20
 
 RUN_TYPES = frozenset({"run.start", "run.end"})
+
+ADAPTER_ACTORS: Mapping[str, frozenset[str]] = {
+    "fact.added": frozenset({"capability", "agent"}),
+    "fact.retracted": frozenset({"capability", "agent"}),
+    "template.version": frozenset({"agent"}),
+    "action.fired": frozenset({"agent", "scheduler"}),
+    "action.result": frozenset({"capability"}),
+    "finding.recorded": frozenset({"agent"}),
+    "defender.event": frozenset({"capability", "agent"}),
+    "policy.decision": frozenset({"scheduler", "agent"}),
+}
 SUBMIT, OPEN_RUN, CLOSE_RUN, PING = "submit", "open_run", "close_run", "ping"
 
 
@@ -56,12 +67,10 @@ class ProducerGrant:
 
 def grants(socket_dir: Path) -> tuple[ProducerGrant, ...]:
     """Every stream event type belongs to exactly one producer (test-enforced)."""
-    everyone = frozenset(ACTORS)
     system = frozenset({"system"})
-    adapter_types = set(EVENT_FIELDS) - {"scope.decision"} - RUN_TYPES
     return (
         ProducerGrant("proxy", socket_dir / "proxy" / "audit.sock", {"scope.decision": system}),
-        ProducerGrant("adapter", socket_dir / "adapter" / "audit.sock", {t: everyone for t in sorted(adapter_types)}),
+        ProducerGrant("adapter", socket_dir / "adapter" / "audit.sock", dict(sorted(ADAPTER_ACTORS.items()))),
         ProducerGrant(
             "supervisor",
             socket_dir / "supervisor" / "audit.sock",

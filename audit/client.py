@@ -38,7 +38,7 @@ class EventClient:
             return await asyncio.wait_for(self._roundtrip(frame), self._timeout)
         except AuditUnavailable:
             raise
-        except (OSError, EOFError, asyncio.TimeoutError, ProtocolError, ValueError, asyncio.LimitOverrunError) as exc:
+        except (OSError, EOFError, asyncio.TimeoutError, ProtocolError, ValueError, TypeError, asyncio.LimitOverrunError) as exc:
             raise AuditUnavailable(f"{type(exc).__name__}: {exc}") from exc
 
     async def _roundtrip(self, frame: dict) -> Stamped:

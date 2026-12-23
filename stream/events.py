@@ -139,7 +139,7 @@ class Emitter:
             self._fh = sink
             self._owns = False
 
-    def emit(self, type: str, actor: str, **fields: object) -> dict:
+    def emit(self, type: str, actor: str, /, **fields: object) -> dict:
         # The envelope is stamped here and only here. A caller that smuggles an
         # envelope key through fields could forge seq, run_id, or the timestamp,
         # so reject it before anything is built.
