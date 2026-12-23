@@ -62,7 +62,7 @@ class Engagement:
         if not state.exists():
             raise ProvisionError(f"engagement {engagement_id!r} is not provisioned under {host.home}")
         raw = json.loads(state.read_text())
-        return cls(engagement_id, layout, raw["manifest_digest"], raw["spec_hash"])
+        return cls(engagement_id, layout, raw["manifest_digest"], raw.get("spec_hash") or "")
 
     @property
     def compose_file(self) -> Path:
@@ -122,6 +122,7 @@ def provision(
         raise ProvisionError(f"image {ref} is not present locally; pull it by digest first")
     profile = image_mod.profile_for(digest, list(host.profile_dirs))
 
+    _bind_manifest(layout, m.digest, prior)
     pins = _ensure_pins(layout, m, resolver or Resolver())
     plan = compile_plan(m, pins, reserved=[IPv4Network(egress_subnet(m.engagement_id)[0])])
     values = secrets_mod.ensure(layout.secrets, profile, supplied_secrets)
@@ -175,6 +176,17 @@ def provision(
 def _read_state(layout: Layout) -> dict | None:
     path = layout.root / "state.json"
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def _bind_manifest(layout: Layout, digest: str, prior: dict | None) -> None:
+    """Record which manifest this engagement belongs to before the first file that depends on it exists. A crash anywhere
+    after this point leaves the one-manifest guard in place; pins with no binding are refused, not trusted."""
+    if prior is None:
+        if (layout.root / "pins.json").exists():
+            raise ProvisionError(
+                f"{layout.root / 'pins.json'} exists with no manifest binding; `artex teardown` this engagement first"
+            )
+        write_atomic(layout.root / "state.json", json.dumps({"manifest_digest": digest, "spec_hash": None, "phase": "provisioning"}, indent=2))
 
 
 def _ensure_pins(layout: Layout, m: Manifest, resolver: Resolver) -> PinTable:
@@ -233,15 +245,20 @@ def _halt(eng: Engagement, docker: Docker) -> None:
     docker.stop(eng.compose_file, "artex")
 
 
-def stop(eng: Engagement, docker: Docker) -> None:
-    """Kill switch from another shell: halt, then close the run if one is open."""
-    _halt(eng, docker)
+def _close_open_run(eng: Engagement, reason: str) -> None:
+    """Close the run the audit writer holds open, if it is reachable and one is."""
     client = EventClient(eng.layout.supervisor_socket)
     try:
         if asyncio.run(client.ping()).event.get("state") == "open":
-            asyncio.run(client.close_run("operator_stop"))
+            asyncio.run(client.close_run(reason))
     except AuditUnavailable:
         pass
+
+
+def stop(eng: Engagement, docker: Docker) -> None:
+    """Kill switch from another shell: halt, then close the run if one is open."""
+    _halt(eng, docker)
+    _close_open_run(eng, "operator_stop")
 
 
 def run(
@@ -253,7 +270,7 @@ def run(
 ) -> RunReport:
     layout = eng.layout
     state = _read_state(layout)
-    if not state or state["spec_hash"] != eng.spec_hash:
+    if not state or state.get("phase") != "provisioned" or state["spec_hash"] != eng.spec_hash:
         raise ProvisionError("engagement is not provisioned in its current spec; run `artex provision` again")
     provision_json = json.loads((layout.root / "provision.json").read_text())
     m = load(layout.root / "manifest.yaml")
@@ -309,25 +326,80 @@ def status(eng: Engagement, docker: Docker) -> StatusReport:
     return StatusReport(state.get("phase", "unknown"), services)
 
 
-def teardown(eng: Engagement, docker: Docker, evidence_dir: Path | None) -> list[Path]:
+def teardown(eng: Engagement, docker: Docker, evidence_dir: Path | None, accept_unclosed: bool = False) -> list[Path]:
     """Remove the stack and every local secret. The audit file is the only copy until off-host shipping exists, so it is
-    copied and re-hashed first; without a destination, teardown refuses."""
-    kept: list[Path] = []
-    if eng.layout.root.exists():
-        if evidence_dir is None:
-            raise ProvisionError("the local audit file is the only copy: pass --evidence-dir to keep it")
-        dest = evidence_dir / eng.id
-        dest.mkdir(parents=True, exist_ok=True)
-        for src in (eng.layout.stream, eng.layout.root / "provision.json"):
-            if src.exists():
-                shutil.copy2(src, dest / src.name)
-                if _sha(src) != _sha(dest / src.name):
-                    raise ProvisionError(f"evidence copy of {src.name} does not match; nothing was removed")
-                kept.append(dest / src.name)
+    copied and re-hashed after the stack is down, when the writer has flushed its last event; without a destination,
+    teardown refuses. An open run is closed first (`torn_down`). One that cannot be closed refuses the teardown unless the
+    operator accepts the gap, which is then written beside the evidence. Every step is safe to rerun."""
+    if not eng.layout.root.exists():
+        return []
+    if evidence_dir is None:
+        raise ProvisionError("the local audit file is the only copy: pass --evidence-dir to keep it")
+    _close_open_run(eng, "torn_down")
+    unclosed = _unclosed_runs(eng.layout.stream)
+    if unclosed and not accept_unclosed:
+        raise ProvisionError(
+            f"run(s) {', '.join(unclosed)} have no run.end and the audit writer cannot close them; nothing was removed.\n"
+            "Bring the stack up with `artex provision` and rerun, or pass --accept-unclosed to keep the gap on record."
+        )
     if eng.compose_file.exists():
         docker.down(eng.compose_file)
-    shutil.rmtree(eng.layout.root, ignore_errors=True)
+    kept = _copy_evidence(eng, evidence_dir, unclosed)
+    _remove_tree(eng.layout.root)
     return kept
+
+
+def _unclosed_runs(stream: Path) -> list[str]:
+    if not stream.exists():
+        return []
+    started: dict[str, None] = {}
+    for line in stream.read_text(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") == "run.start":
+            started[event.get("run_id", "?")] = None
+        elif event.get("type") == "run.end":
+            started.pop(event.get("run_id", "?"), None)
+    return list(started)
+
+
+def _copy_evidence(eng: Engagement, evidence_dir: Path, unclosed: list[str]) -> list[Path]:
+    """Copy into `<evidence>/<id>`, or `<id>.<digest>` when that directory already holds different evidence for the same
+    id. A file that is already there and identical is kept as is; one that differs is never overwritten."""
+    sources = [p for p in (eng.layout.stream, eng.layout.root / "provision.json") if p.exists()]
+    dest = evidence_dir / eng.id
+    if not _compatible(dest, sources):
+        fingerprint = hashlib.sha256(b"".join(p.name.encode() + b"\0" + p.read_bytes() for p in sources)).hexdigest()[:12]
+        dest = evidence_dir / f"{eng.id}.{fingerprint}"
+    dest.mkdir(parents=True, exist_ok=True)
+    kept = []
+    for src in sources:
+        target = dest / src.name
+        if not target.exists():
+            partial = dest / f".{src.name}.partial"
+            shutil.copy2(src, partial)
+            os.replace(partial, target)
+        if _sha(src) != _sha(target):
+            raise ProvisionError(f"evidence copy of {src.name} does not match; the local files were kept")
+        kept.append(target)
+    if unclosed:
+        write_atomic(dest / "unclosed-runs.txt", "\n".join(unclosed) + "\n")
+    return kept
+
+
+def _compatible(dest: Path, sources: list[Path]) -> bool:
+    return all(not (dest / src.name).exists() or _sha(dest / src.name) == _sha(src) for src in sources)
+
+
+def _remove_tree(root: Path) -> None:
+    failures: list[str] = []
+    shutil.rmtree(root, onexc=lambda _fn, path, exc: failures.append(f"{path}: {exc}"))
+    if failures or root.exists():
+        raise ProvisionError(
+            f"{root} was not fully removed; secrets and the CA key may remain:\n  " + "\n  ".join(failures[:10])
+        )
 
 
 def _sha(path: Path) -> str:

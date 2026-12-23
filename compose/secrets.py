@@ -31,12 +31,16 @@ def parse_flags(flags: list[str]) -> dict[str, str]:
 
 def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) -> dict[str, str]:
     """Create-if-missing, so a rerun yields the same values."""
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    for stale in directory.glob(".*.tmp"):
+        stale.unlink()
     values: dict[str, str] = {}
     for name in (ADMIN_SECRET, *profile.generated_secrets):
         path = directory / name
         if not path.exists():
             write_atomic(path, _secrets.token_hex(24), 0o600)
+        path.chmod(0o600)
         values[name] = path.read_text()
     for name in profile.supplied_secrets:
         path = directory / name
@@ -44,6 +48,7 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
             write_atomic(path, supplied[name], 0o600)
         elif not path.exists():
             raise SecretMissing(f"secret {name!r} is required: pass --secret {name}=@/path/to/file")
+        path.chmod(0o600)
         values[name] = path.read_text()
     return values
 

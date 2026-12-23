@@ -40,6 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("teardown", help="remove the stack and local state, keeping the audit record")
     t.add_argument("engagement")
     t.add_argument("--evidence-dir", type=Path)
+    t.add_argument("--accept-unclosed", action="store_true",
+                   help="tear down although a run has no run.end and cannot be closed; the gap is recorded beside the evidence")
 
     sc = sub.add_parser("scope", help="inspect scope").add_subparsers(dest="scope_cmd", required=True)
     e = sc.add_parser("explain", help="what the proxy would decide for one request; no Docker needed")
@@ -87,7 +89,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         for name, state in s.services.items():
             print(f"  {name:13} {state}")
     else:
-        kept = lifecycle.teardown(eng, docker, args.evidence_dir)
+        kept = lifecycle.teardown(eng, docker, args.evidence_dir, args.accept_unclosed)
         print("evidence   " + (", ".join(map(str, kept)) or "none") + "\nremoved    stack, volumes, CA key, secrets, engagement dir")
     return 0
 

@@ -100,15 +100,25 @@ class Resolver:
 
 
 def write_atomic(path: Path, text: str, mode: int = 0o644) -> bool:
-    """Write only when the bytes differ, through a temp file and a rename. Returns whether it wrote."""
+    """Write only when the bytes differ, through a fresh temp file and a rename. The temp file is created exclusively at
+    `mode`, so a stale one left by a crash can neither be reused nor leak its old permissions. A file whose bytes already
+    match but whose mode does not is corrected in place. Returns whether it wrote."""
     if path.exists() and path.read_text() == text:
+        if path.stat().st_mode & 0o777 != mode:
+            path.chmod(mode)
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     os.replace(tmp, path)
     return True

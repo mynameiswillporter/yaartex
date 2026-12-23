@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -356,9 +357,52 @@ class Provisioning(ProvisionCase):
         self.docker.health = "starting"
         with self.assertRaisesRegex(ProvisionError, "unverified"):
             self.provision()
-        self.assertFalse((self.home / "acme-2026-12/state.json").exists())
+        state = json.loads((self.home / "acme-2026-12/state.json").read_text())
+        self.assertEqual((state["phase"], state["manifest_digest"]), ("provisioning", concrete_manifest().digest))
         self.docker.health = "healthy"
         self.assertTrue(self.provision().changed)
+        self.assertEqual(json.loads((self.home / "acme-2026-12/state.json").read_text())["phase"], "provisioned")
+
+    def test_a_crash_before_the_stack_is_up_keeps_the_one_manifest_guard(self):
+        self.docker.health = "starting"
+        with self.assertRaisesRegex(ProvisionError, "unverified"):
+            self.provision()
+        self.docker.health = "healthy"
+        other = write_manifest(self.dir, "other.yaml", intensity__noise_ceiling=999)
+        with self.assertRaisesRegex(ProvisionError, "a fresh instance per manifest"):
+            self.provision(other)
+        self.assertEqual(json.loads((self.home / "acme-2026-12/pins.json").read_text())["app.acme.test"], ["203.0.113.10"])
+
+    def test_pins_with_no_manifest_binding_are_refused_not_reused(self):
+        root = self.home / "acme-2026-12"
+        root.mkdir(parents=True)
+        (root / "pins.json").write_text("{}")
+        with self.assertRaisesRegex(ProvisionError, "no manifest binding"):
+            self.provision()
+
+    def test_an_unfinished_provision_cannot_be_run_but_can_be_torn_down(self):
+        self.docker.health = "starting"
+        with self.assertRaises(ProvisionError):
+            self.provision()
+        eng = lifecycle.Engagement.open(self.host, "acme-2026-12")
+        with self.assertRaisesRegex(ProvisionError, "not provisioned"):
+            lifecycle.run(eng, self.docker, sleep=lambda s: None)
+        lifecycle.teardown(eng, self.docker, self.dir / "ev")
+        self.assertFalse((self.home / "acme-2026-12").exists())
+
+    def test_secret_and_env_files_end_0600_even_after_a_stale_wider_temp_file(self):
+        secrets_dir = self.home / "acme-2026-12/secrets"
+        secrets_dir.mkdir(parents=True, mode=0o700)
+        for stale in (".llm_api_key.tmp", ".db_password.tmp", ".artex.env.tmp"):
+            (secrets_dir / stale).write_text("stale")
+            (secrets_dir / stale).chmod(0o644)
+        (secrets_dir / "llm_api_key").write_text(SUPPLIED["llm_api_key"])
+        (secrets_dir / "llm_api_key").chmod(0o644)
+        self.provision()
+        for path in secrets_dir.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
+        self.assertEqual(secrets_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((secrets_dir / "llm_api_key").read_text(), SUPPLIED["llm_api_key"])
 
     def test_a_different_manifest_for_the_same_engagement_is_refused(self):
         self.provision()
@@ -545,6 +589,92 @@ class RunAndTeardown(ProvisionCase):
         self.assertFalse(self.eng.layout.root.exists())
         self.assertEqual(self.docker.names(), ["start", "down"])
         lifecycle.teardown(self.eng, self.docker, evidence)
+
+    def open_a_run(self):
+        asyncio.run(lifecycle.EventClient(self.eng.layout.supervisor_socket).open_run(self.eng.manifest_digest, IMAGE))
+
+    def test_teardown_closes_an_open_run_before_the_stack_goes_down(self):
+        self.open_a_run()
+        lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+        events = read_events(self.dir / "ev/acme-2026-12/stream.jsonl")
+        self.assertEqual([e["type"] for e in events], ["run.start", "run.end"])
+        self.assertEqual(events[-1]["quiescence_reason"], "torn_down")
+        self.assertEqual(self.docker.names(), ["down"])
+
+    def test_teardown_with_an_open_run_it_cannot_close_refuses_and_removes_nothing(self):
+        self.open_a_run()
+        self.writer.close()
+        with self.assertRaisesRegex(ProvisionError, "no run.end"):
+            lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+        self.assertTrue(self.eng.layout.root.exists())
+        self.assertEqual(self.docker.calls, [])
+        self.assertFalse((self.dir / "ev").exists())
+
+    def test_an_accepted_unclosed_run_is_written_beside_the_evidence(self):
+        self.open_a_run()
+        self.writer.close()
+        lifecycle.teardown(self.eng, self.docker, self.dir / "ev", accept_unclosed=True)
+        run_id = read_events(self.dir / "ev/acme-2026-12/stream.jsonl")[0]["run_id"]
+        self.assertEqual((self.dir / "ev/acme-2026-12/unclosed-runs.txt").read_text(), run_id + "\n")
+        self.assertFalse(self.eng.layout.root.exists())
+
+    def test_evidence_written_while_the_stack_goes_down_is_in_the_copy(self):
+        self.run_it()
+        stream = self.eng.layout.stream
+        down = self.docker.down
+
+        def down_then_flush(f):
+            down(f)
+            with open(stream, "a") as fh:
+                fh.write(stream.read_text().splitlines()[-1] + "\n")
+
+        self.docker.down = down_then_flush
+        lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+        self.assertEqual(len((self.dir / "ev/acme-2026-12/stream.jsonl").read_text().splitlines()), 3)
+
+    def test_a_second_engagement_with_the_same_id_never_overwrites_the_first_evidence(self):
+        self.run_it()
+        evidence = self.dir / "evidence"
+        first = self.eng.layout.stream.read_text()
+        lifecycle.teardown(self.eng, self.docker, evidence)
+
+        self.setUp()
+        self.run_it()
+        second = self.eng.layout.stream.read_text()
+        self.assertNotEqual(first, second)
+        kept = lifecycle.teardown(self.eng, self.docker, evidence)
+
+        self.assertEqual((evidence / "acme-2026-12/stream.jsonl").read_text(), first)
+        self.assertEqual(kept[0].read_text(), second)
+        self.assertNotEqual(kept[0].parent, evidence / "acme-2026-12")
+        self.assertEqual(sorted(p.name for p in evidence.iterdir()), sorted(["acme-2026-12", kept[0].parent.name]))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can remove a read-only directory")
+    def test_teardown_that_failed_after_the_copy_reuses_the_identical_evidence_on_rerun(self):
+        self.run_it()
+        evidence = self.dir / "evidence"
+        locked = self.eng.layout.secrets
+        locked.chmod(0o500)
+        try:
+            with self.assertRaises(ProvisionError):
+                lifecycle.teardown(self.eng, self.docker, evidence)
+        finally:
+            locked.chmod(0o700)
+        lifecycle.teardown(self.eng, self.docker, evidence)
+        self.assertEqual([p.name for p in evidence.iterdir()], ["acme-2026-12"])
+        self.assertFalse(self.eng.layout.root.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can remove a read-only directory")
+    def test_teardown_that_cannot_remove_the_secrets_fails_loudly_and_says_so(self):
+        self.run_it()
+        locked = self.eng.layout.secrets
+        locked.chmod(0o500)
+        try:
+            with self.assertRaisesRegex(ProvisionError, "not fully removed.*secrets"):
+                lifecycle.teardown(self.eng, self.docker, self.dir / "evidence")
+            self.assertTrue((locked / "db_password").exists())
+        finally:
+            locked.chmod(0o700)
 
     def test_status_reports_each_service(self):
         report = lifecycle.status(self.eng, self.docker)

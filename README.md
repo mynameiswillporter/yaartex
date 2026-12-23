@@ -20,7 +20,7 @@ State lives under `$ARTEX_HOME` (default `~/.artex`), one 0700 directory per eng
 ./artex teardown acme-2026-12 --evidence-dir /srv/evidence
 ```
 
-`provision` is idempotent and refuses a different manifest for the same engagement id. `stop` is the kill switch from another shell, `status` shows the stack, and `scope explain` asks the proxy's own decision function about a request without Docker:
+`provision` is idempotent and refuses a different manifest for the same engagement id, from the first moment it touches the engagement. `teardown` closes an open run (`torn_down`), copies the evidence after the stack is down, never overwrites evidence already in `--evidence-dir` (a second engagement with the same id lands in `<id>.<fingerprint>`), and fails loudly if any secret could not be removed. `stop` is the kill switch from another shell, `status` shows the stack, and `scope explain` asks the proxy's own decision function about a request without Docker:
 
 ```
 ./artex scope explain engagements/acme.yaml DELETE https://app.acme.test/api/users/9
