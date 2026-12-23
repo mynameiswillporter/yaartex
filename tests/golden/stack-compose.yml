@@ -1,0 +1,175 @@
+name: artex-acme-2026-12
+services:
+  gate:
+    image: artex-gate:test
+    command:
+    - python
+    - -m
+    - proxy.gate
+    - supervise
+    - --plan
+    - /etc/artex/scope-plan.json
+    - --digest
+    - sha256:4c36b81f9cd4ac9330b6ac93730cdf2f25b4bc89d2e31fa230c073857f82d9c5
+    - --socket
+    - /run/audit/proxy/audit.sock
+    - --leaf-dir
+    - /etc/artex-leaf
+    - --rules
+    - /etc/artex/rules.nft
+    - --deny-all
+    - /etc/artex/deny-all.nft
+    - --ulogd-conf
+    - /etc/artex/ulogd.conf
+    - --proxy-uid
+    - '65500'
+    cap_drop:
+    - ALL
+    cap_add:
+    - NET_ADMIN
+    - SETUID
+    - SETGID
+    security_opt:
+    - no-new-privileges:true
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: '1'
+    dns:
+    - 127.0.0.1
+    networks:
+    - egress
+    ports:
+    - 127.0.0.1:8081:8081
+    volumes:
+    - type: bind
+      source: /srv/artex/acme-2026-12/config
+      target: /etc/artex
+      read_only: true
+    - type: bind
+      source: /srv/artex/acme-2026-12/leaf
+      target: /etc/artex-leaf
+      read_only: true
+    - type: bind
+      source: /srv/artex/acme-2026-12/run/proxy
+      target: /run/audit/proxy
+      read_only: false
+    tmpfs:
+    - /run/gate
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -m
+      - proxy.gate
+      - health
+      - --socket
+      - /run/audit/proxy/audit.sock
+      - --rules-sha
+      - 52bdd5bd6d0ce65a4110c4f68a3c5b94177ce90b4038e533ec38f466034e34da
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: 'no'
+  audit-writer:
+    image: artex-gate:test
+    command:
+    - python
+    - -m
+    - audit.writer
+    - --engagement
+    - acme-2026-12
+    - --manifest-digest
+    - sha256:4c36b81f9cd4ac9330b6ac93730cdf2f25b4bc89d2e31fa230c073857f82d9c5
+    - --sink
+    - /data/stream.jsonl
+    - --socket-dir
+    - /run/audit
+    user: 1000:1000
+    network_mode: none
+    cap_drop:
+    - ALL
+    read_only: true
+    volumes:
+    - type: bind
+      source: /srv/artex/acme-2026-12/audit
+      target: /data
+      read_only: false
+    - type: bind
+      source: /srv/artex/acme-2026-12/run
+      target: /run/audit
+      read_only: false
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import asyncio;from pathlib import Path;from audit.client import EventClient;asyncio.run(EventClient(Path('/run/audit/supervisor/audit.sock'),timeout_s=1).ping())
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: 'no'
+  postgres:
+    image: postgres@sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+    command:
+    - postgres
+    - -c
+    - listen_addresses=127.0.0.1
+    network_mode: service:gate
+    env_file:
+    - /srv/artex/acme-2026-12/secrets/postgres.env
+    cap_drop:
+    - ALL
+    cap_add:
+    - CHOWN
+    - DAC_OVERRIDE
+    - FOWNER
+    - SETGID
+    - SETUID
+    security_opt:
+    - no-new-privileges:true
+    volumes:
+    - pgdata:/var/lib/postgresql/data
+    - type: bind
+      source: /srv/artex/acme-2026-12/config/pg-init-app-role.sh
+      target: /docker-entrypoint-initdb.d/pg-init-app-role.sh
+      read_only: true
+    depends_on:
+      gate:
+        condition: service_healthy
+    restart: 'no'
+  artex:
+    image: sha256:abababababababababababababababababababababababababababababababab
+    network_mode: service:gate
+    user: 10001:10001
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    env_file:
+    - /srv/artex/acme-2026-12/secrets/artex.env
+    environment:
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      ARTEX_LLM_URL: https://llm.vendor.example/v1
+      ARTEX_SANDBOX: required
+      ARTEX_TURBO: 'off'
+    volumes:
+    - type: bind
+      source: /srv/artex/acme-2026-12/bundles/0123456789abcdef.pem
+      target: /etc/ssl/certs/ca-certificates.crt
+      read_only: true
+    depends_on:
+      gate:
+        condition: service_healthy
+      audit-writer:
+        condition: service_healthy
+      postgres:
+        condition: service_started
+    restart: 'no'
+networks:
+  egress:
+    ipam:
+      config:
+      - subnet: 10.200.247.0/24
+        gateway: 10.200.247.1
+volumes:
+  pgdata: {}

@@ -1,0 +1,202 @@
+"""Gate entrypoint. A root supervisor owns the nft ruleset; the proxy worker runs as an unprivileged uid.
+
+supervisor: load rules, start ulogd and the worker, then wait. Any of worker exit, SIGTERM/SIGUSR1 (the kill switch) or
+the time-box deadline replaces the ruleset with deny-all and exits. The worker holds no nft capability, so a bug in the
+proxy cannot widen egress, and a dead proxy cannot leave the allowlist open.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from ipaddress import IPv4Address
+from pathlib import Path
+
+from audit.client import AuditUnavailable, EventClient
+from proxy import dns, flow, tls
+from proxy.decisions import DecisionLog
+from scope.model import Decision, Layer, RuleId, TargetClass, Verdict
+from scope.never import NEVER_NETS
+from scope.plan import PlanError, ScopePlan
+
+log = logging.getLogger("gate")
+
+READY = Path("/run/gate/ready")
+NETLOG = Path("/run/gate/netlog.jsonl")
+PROXY_PORT = 15001
+DNS_PORT = 5353
+
+
+def load_plan(path: Path, expected_digest: str) -> ScopePlan:
+    """The proxy refuses to start on a plan from a different manifest than the run's."""
+    plan = ScopePlan.from_json(path.read_text())
+    if plan.manifest_digest != expected_digest:
+        raise PlanError(f"scope plan is for {plan.manifest_digest}, run is {expected_digest}")
+    if missing := [n for n in NEVER_NETS if n not in plan.nets.never]:
+        raise PlanError(f"scope plan lacks the never-list entries {[str(n) for n in missing]}")
+    return plan
+
+
+def _first(rec: dict, *keys: str):
+    for key in keys:
+        if key in rec:
+            return rec[key]
+    raise KeyError(keys[0])
+
+
+def parse_netlog_line(line: str) -> Decision | None:
+    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Address fields are
+    accepted as dotted strings or as integers, since ulogd's JSON output has differed on that."""
+    try:
+        rec = json.loads(line)
+        marker, verdict, rule = rec["oob.prefix"].strip().split(":", 2)
+        addr = _first(rec, "ip.daddr", "ip.daddr.str")
+        addr = str(IPv4Address(addr)) if isinstance(addr, int) else str(IPv4Address(str(addr)))
+        proto_no = int(rec.get("ip.protocol", 0))
+        proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(proto_no, str(proto_no))
+        port = rec.get("tcp.dport", rec.get("udp.dport", 0))
+        dest = f"{addr}:{port}/{proto}" if port else f"{addr}/{proto}"
+        if marker != "S":
+            return None
+        target = TargetClass.THIRD_PARTY if rule.startswith("builtin:") else TargetClass.TARGET
+        return Decision(dest, target, Layer.NETWORK, Verdict(verdict), RuleId(rule))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
+ULOGD_PLUGINS = ("ulogd_inppkt_NFLOG.so", "ulogd_raw2packet_BASE.so", "ulogd_filter_IP2STR.so", "ulogd_output_JSON.so")
+
+
+def ulogd_config(body: str, search_roots: tuple[Path, ...] = (Path("/usr/lib"),)) -> str:
+    """The rendered stack body with `plugin=` lines for wherever this image installed ulogd's plugins."""
+    for root in search_roots:
+        found = next(root.rglob("ulogd_output_JSON.so"), None)
+        if found is not None:
+            plugins = "".join(f'plugin="{found.parent / name}"\n' for name in ULOGD_PLUGINS)
+            return body.replace("[global]\n", f"[global]\n{plugins}", 1)
+    raise FileNotFoundError("ulogd's JSON output plugin is not installed in this image")
+
+
+async def tail(path: Path, log_: DecisionLog) -> None:
+    while not path.exists():
+        await asyncio.sleep(0.2)
+    with open(path, encoding="utf-8") as fh:
+        fh.seek(0, os.SEEK_END)
+        while True:
+            line = fh.readline()
+            if not line.endswith("\n"):
+                await asyncio.sleep(0.05)
+                continue
+            decision = parse_netlog_line(line)
+            if decision is not None:
+                await log_.record_after_the_fact(decision)
+
+
+async def run_worker(args: argparse.Namespace) -> None:
+    plan = load_plan(args.plan, args.digest)
+    client = EventClient(args.socket)
+
+    def on_gap(why: str) -> None:
+        print(f"gate halting: {why}", file=sys.stderr, flush=True)
+        os._exit(3)
+
+    decisions = DecisionLog(client, on_gap)
+    leaves = tls.load_leaves(args.leaf_dir, sorted(plan.app)) if args.leaf_dir else {}
+    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never), leaves)
+    acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
+    await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
+    await client.ping()
+    await asyncio.gather(tail(NETLOG, decisions), acceptor.task)
+
+
+def supervise(args: argparse.Namespace) -> int:
+    plan = load_plan(args.plan, args.digest)
+    rules = args.rules.read_text()
+    sh = lambda *cmd: subprocess.run(cmd, check=True)
+    sh("nft", "-f", str(args.rules))
+    READY.parent.mkdir(parents=True, exist_ok=True)
+    ulogd_conf = READY.parent / "ulogd.conf"
+    ulogd_conf.write_text(ulogd_config(args.ulogd_conf.read_text()))
+    ulogd = subprocess.Popen(["ulogd", "-c", str(ulogd_conf)])
+    worker = subprocess.Popen(
+        [sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
+         "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
+         *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else [])],
+        user=args.proxy_uid, group=args.proxy_uid,
+    )
+    READY.write_text(hashlib.sha256(rules.encode()).hexdigest())
+    stop = []
+    for sig in (signal.SIGTERM, signal.SIGUSR1, signal.SIGINT):
+        signal.signal(sig, lambda s, _f: stop.append(signal.Signals(s).name))
+    deadline = plan.time_box[1].timestamp()
+    why = "worker exited"
+    while worker.poll() is None:
+        if stop:
+            why = f"operator signal {stop[0]}"
+            break
+        if time.time() >= deadline:
+            why = "time box ended"
+            break
+        time.sleep(0.2)
+    READY.unlink(missing_ok=True)
+    sh("nft", "-f", str(args.deny_all))
+    print(f"gate halted: {why}; egress is deny-all", file=sys.stderr, flush=True)
+    for proc in (worker, ulogd):
+        proc.terminate()
+    return 0 if stop else 1
+
+
+def health(args: argparse.Namespace) -> int:
+    """Healthy means the rendered ruleset is the loaded one, the proxy is listening, and the audit writer answers."""
+    if not (READY.exists() and READY.read_text() == args.rules_sha):
+        return 1
+    try:
+        socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=1).close()
+        asyncio.run(EventClient(args.socket, timeout_s=1).ping())
+    except (OSError, AuditUnavailable):
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="proxy.gate")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("supervise", "worker"):
+        p = sub.add_parser(name)
+        p.add_argument("--plan", type=Path, required=True)
+        p.add_argument("--digest", required=True)
+        p.add_argument("--socket", type=Path, required=True)
+        p.add_argument("--leaf-dir", type=Path)
+        p.add_argument("--upstream-ca", type=Path)
+        if name == "supervise":
+            p.add_argument("--rules", type=Path, required=True)
+            p.add_argument("--deny-all", type=Path, required=True)
+            p.add_argument("--ulogd-conf", type=Path, required=True)
+            p.add_argument("--proxy-uid", type=int, required=True)
+    h = sub.add_parser("health")
+    h.add_argument("--socket", type=Path, required=True)
+    h.add_argument("--rules-sha", required=True)
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO)
+    if args.cmd == "health":
+        return health(args)
+    try:
+        if args.cmd == "supervise":
+            return supervise(args)
+        asyncio.run(run_worker(args))
+    except PlanError as exc:
+        print(f"refusing to start: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
