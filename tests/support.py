@@ -64,7 +64,7 @@ def make_profile():
         "generated_secrets": ["db_password"],
         "supplied_secrets": ["llm_api_key"],
         "console_port": 8081,
-        "needs_net_raw": False,
+        "cap_add": [],
         "postgres_image": "postgres@sha256:" + "cd" * 32,
         "postgres_app_password_secret": "db_password",
     })

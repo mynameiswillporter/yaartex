@@ -22,6 +22,13 @@ EXPECTED = (lifecycle.ProvisionError, ManifestInvalid, PlanError, ProfileMissing
             secrets_mod.SecretMissing, ValueError, LookupError)
 
 
+def _existing_file(text: str) -> Path:
+    path = Path(text).resolve()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"not a file: {text}")
+    return path
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="artex", description="Scoped, contained stock ARTEX for one engagement.")
     ap.add_argument("--home", help="engagement state directory (default $ARTEX_HOME or ~/.artex)")
@@ -32,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--image-repo", help="pull the pinned ARTEX digest from this repository")
     p.add_argument("--secret", action="append", default=[], metavar="NAME=VALUE|@FILE")
     p.add_argument("--console-bind", default="127.0.0.1")
-    p.add_argument("--upstream-ca", type=Path, help="extra CA the gate trusts for the targets' real certificates")
+    p.add_argument("--upstream-ca", type=_existing_file, help="extra CA the gate trusts for the targets' real certificates")
 
     for name, text in (("run", "start ARTEX under supervision; Ctrl-C is the kill switch"),
                        ("stop", "kill switch from another shell"), ("status", "show the stack's state")):

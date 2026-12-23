@@ -1,0 +1,33 @@
+schema_version: 1
+engagement:
+  id: lab-bringup
+  client: Lab Fixture
+  time_box: { start: @START@, end: @END@ }
+scope:
+  network:
+    allow: ["198.51.100.10/32"]
+    deny: []
+  app:
+    - host: app.lab.test
+      path_deny: ["/admin/*"]
+      method_deny: ["DELETE"]
+  osint_sources: {}
+intensity:
+  noise_ceiling: 120
+  coverage_mode: false
+  destructive_allowed: false
+  exploitation_depth: confirm
+authorized:
+  barred_techniques: ["dos"]
+  real_pii_exfiltration: false
+  proof: synthetic
+plumbing:
+  artex_image: @IMAGE@
+  llm_endpoint:
+    url: https://llm.lab.test/
+    data_terms: zero_retention
+  budgets: { tokens: 1000, wall_clock_h: 1, spend_usd: 1 }
+  audit_sink: file://lab/
+measurement:
+  run_count: 1
+  thresholds: { retrigger_miss_max: 0.05, recall_min: 0.80, variance_max: 0.10 }

@@ -139,10 +139,11 @@ def provision(
         write_atomic(layout.bundles / name, extended.decode())
         bundle_sources[path] = name
 
+    uid, gid = (0, 0) if docker.rootless() else (os.getuid(), os.getgid())
     spec = build_stack_spec(
         plan, m.engagement_id, profile, layout, artex_image=ref, gate_image=ensure_gate_image(docker),
         bundle_sources=bundle_sources, console_bind=host.console_bind, upstream_ca=host.upstream_ca,
-        uid=os.getuid(), gid=os.getgid(), plain_env=plain_env,
+        uid=uid, gid=gid, plain_env=plain_env,
     )
     changed = _write_spec(layout, spec)
     write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())
@@ -219,14 +220,14 @@ def _write_spec(layout: Layout, spec: StackSpec) -> bool:
 
 
 def _services_healthy(docker: Docker, eng: Engagement) -> bool:
-    return all(docker.status(eng.compose_file, s).health == "healthy" for s in ("gate", "audit-writer"))
+    return all(docker.status(eng.compose_file, s).health == "healthy" for s in ("gate", "audit-writer", "postgres"))
 
 
 def _wait_healthy(docker: Docker, eng: Engagement, wait_s: float, sleep: Callable[[float], None]) -> None:
     waited = 0.0
     while not _services_healthy(docker, eng):
         if waited >= wait_s:
-            raise ProvisionError("the gate or the audit writer did not become healthy; the ruleset is unverified")
+            raise ProvisionError("the gate, the audit writer or Postgres did not become healthy; the ruleset is unverified")
         sleep(2)
         waited += 2
 
@@ -276,7 +277,7 @@ def run(
     if m.digest != eng.manifest_digest:
         raise ProvisionError("the stored manifest does not match the provisioned digest")
     if not _services_healthy(docker, eng):
-        raise ProvisionError("the gate or the audit writer is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
+        raise ProvisionError("the gate, the audit writer or Postgres is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
     deadline = min(m.time_box[1], now() + timedelta(hours=m.wall_clock_h))
     client = EventClient(layout.supervisor_socket)
     try:

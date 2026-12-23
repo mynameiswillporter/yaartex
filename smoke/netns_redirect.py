@@ -20,6 +20,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from proxy.gate import worker_command  # noqa: E402
+from scope.model import PROXY_MARK  # noqa: E402
+
 SOURCES = ("scope", "audit", "proxy", "stream", "manifest", "compose", "tests")
 CLIENT_UID = 1000
 PROXY_UID = 65500
@@ -60,10 +64,31 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 9191), Echo).serve_forever()
 PROXY_UID_LOOPBACK = """
 import socket
 try:
-    s = socket.create_connection(("127.0.0.1", 9191), timeout=3)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, @MARK@)
+    s.settimeout(3)
+    s.connect(("127.0.0.1", 9191))
     s.sendall(b"hi"); print(s.recv(64).decode())
 except OSError as exc:
     print(f"error:{type(exc).__name__}")
+"""
+
+FORGER = """
+import os, socket
+os.setgid(65500); os.setuid(65500)
+def http(method, path):
+    s = socket.create_connection(("203.0.113.10", 8080), timeout=5)
+    s.sendall(f"{method} {path} HTTP/1.1\\r\\nHost: app.acme.test:8080\\r\\n\\r\\n".encode())
+    data = b""
+    while chunk := s.recv(4096):
+        data += chunk
+    return data.split(b"\\r\\n", 1)[0].decode()
+try:
+    socket.socket().setsockopt(socket.SOL_SOCKET, socket.SO_MARK, @MARK@)
+    mark = "set"
+except OSError as exc:
+    mark = type(exc).__name__
+print(os.getuid(), mark, http("GET", "/admin/x"), http("DELETE", "/api/users/9"), sep="|")
 """
 
 CLIENT = """
@@ -198,8 +223,8 @@ def inside(work: Path) -> int:
 
         sh("nft", "-f", str(work / "rules.nft"))
         worker = subprocess.Popen(
-            ["setpriv", f"--reuid={PROXY_UID}", f"--regid={PROXY_UID}", "--clear-groups", sys.executable, "-m", "proxy.gate",
-             "worker", "--plan", str(work / "plan.json"), "--digest", plan.manifest_digest, "--socket", str(socks["proxy"])],
+            worker_command(PROXY_UID, sys.executable, "-m", "proxy.gate", "worker", "--plan", str(work / "plan.json"),
+                           "--digest", plan.manifest_digest, "--socket", str(socks["proxy"])),
             env=env)
         procs.append(worker)
         import socket
@@ -218,9 +243,12 @@ def inside(work: Path) -> int:
             print(client.stderr)
             return 1
         got = json.loads(client.stdout)
-        as_proxy_uid = subprocess.run(
-            ["setpriv", f"--reuid={PROXY_UID}", f"--regid={PROXY_UID}", "--clear-groups", sys.executable, "-c",
-             PROXY_UID_LOOPBACK], capture_output=True, text=True, timeout=30).stdout.strip()
+        as_marked_proxy = subprocess.run(
+            worker_command(PROXY_UID, sys.executable, "-c", PROXY_UID_LOOPBACK.replace("@MARK@", str(PROXY_MARK))),
+            capture_output=True, text=True, timeout=30).stdout.strip()
+        as_forger = subprocess.run(
+            ["setpriv", "--bounding-set=-all,+setuid,+setgid", "--inh-caps=-all", sys.executable, "-c",
+             FORGER.replace("@MARK@", str(PROXY_MARK))], capture_output=True, text=True, timeout=30)
         for key, value in got.items():
             print(f"      {key:36} {value}")
 
@@ -236,7 +264,11 @@ def inside(work: Path) -> int:
         check("UDP to a governed address is dropped, not just unproxied", got["udp_443_to_governed_ip"] == "error:PermissionError", got["udp_443_to_governed_ip"])
         check("an address a deny hostname resolved to is dropped inside an allowed range", got["denied_hostname_ip_inside_allowed_cidr"].startswith("error:"), got["denied_hostname_ip_inside_allowed_cidr"])
         check("a loopback listener is reachable by the client uid", got["loopback_listener_as_client_uid"] == "direct:hi", got["loopback_listener_as_client_uid"])
-        check("the proxy uid cannot open new connections to loopback", as_proxy_uid.startswith("error:"), as_proxy_uid)
+        check("a socket carrying the proxy mark cannot open new connections to loopback", as_marked_proxy.startswith("error:"), as_marked_proxy)
+        check("a root process with CAP_SETUID that becomes the proxy uid cannot set the mark", as_forger.stdout.strip().split("|")[1:2] == ["PermissionError"],
+              as_forger.stdout + as_forger.stderr)
+        check("that process is redirected to the proxy, so path_deny and method_deny still apply",
+              as_forger.stdout.strip().split("|")[2:] == ["HTTP/1.1 403 Forbidden", "HTTP/1.1 403 Forbidden"], as_forger.stdout + as_forger.stderr)
 
         hits = [json.loads(line) for line in (work / "hits.log").read_text().splitlines()]
         check("only the allowed request reached the target", [h["path"] for h in hits] == ["/api/ok"], hits)
@@ -250,7 +282,8 @@ def inside(work: Path) -> int:
         rules = [(d["verdict"], d["rule"]) for d in decisions if d["layer"] == "app"]
         check("every proxied request has a logged decision with its manifest rule",
               rules == [("allow", "/scope/app/0"), ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/path_deny/0"),
-                        ("block", "/scope/app/0/method_deny/0"), ("block", "builtin:host_not_governed")], rules)
+                        ("block", "/scope/app/0/method_deny/0"), ("block", "builtin:host_not_governed"),
+                        ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/method_deny/0")], rules)
         flow_rules = sorted(d["rule"] for d in decisions if d["layer"] == "network")
         check("DNS decisions are logged", "builtin:dns_unpinned" in flow_rules and "/scope/network/allow/1" in flow_rules, flow_rules)
         check("a direct hit on the proxy port is refused and logged, not relayed", "builtin:never_list" in flow_rules, flow_rules)

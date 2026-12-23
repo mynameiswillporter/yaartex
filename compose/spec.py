@@ -10,7 +10,7 @@ from typing import Mapping
 import yaml
 
 from compose.image import FORCED_ENV, ImageProfile, ProfileInvalid, check_profile, render_env
-from scope.model import NEVER_LIST, RuleId, UDP_DROP
+from scope.model import NEVER_LIST, PROXY_MARK, RuleId, UDP_DROP
 from scope.never import NEVER_NETS, overlapping
 from scope.plan import ScopePlan
 
@@ -25,6 +25,8 @@ UPSTREAM_CA_IN_GATE = Path("/etc/artex-upstream-ca.pem")
 SOCKET_DIR = Path("/run/audit")
 PG_INIT_NAME = "pg-init-app-role.sh"
 PG_INIT_IN_IMAGE = Path("/docker-entrypoint-initdb.d") / PG_INIT_NAME
+PG_HBA_NAME = "pg_hba.conf"
+PG_HBA_IN_IMAGE = Path("/etc/artex-postgres") / PG_HBA_NAME
 
 
 class RenderError(ValueError):
@@ -62,6 +64,7 @@ class StackSpec:
     deny_all_nft: str
     ulogd_conf: str
     pg_init: str
+    pg_hba: str
 
     @property
     def files(self) -> dict[str, str]:
@@ -72,6 +75,7 @@ class StackSpec:
             "deny-all.nft": self.deny_all_nft,
             "ulogd.conf": self.ulogd_conf,
             PG_INIT_NAME: self.pg_init,
+            PG_HBA_NAME: self.pg_hba,
         }
 
     @property
@@ -135,7 +139,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "",
         "    chain nat_out {",
         "        type nat hook output priority -100; policy accept;",
-        f"        meta skuid {PROXY_UID} return",
+        f"        meta mark {PROXY_MARK:#x} return",
         f"        udp dport 53 redirect to :{DNS_PORT}",
         f"        tcp dport 53 redirect to :{DNS_PORT}",
         '        oifname "lo" return',
@@ -145,7 +149,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "",
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
-        f'        meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
+        f'        meta mark {PROXY_MARK:#x} ip daddr 127.0.0.0/8 ct state new log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         '        oifname "lo" accept',
         "        ip daddr 127.0.0.0/8 accept",
         "        meta nfproto ipv6 drop",
@@ -153,7 +157,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         f'        ip daddr @never4 log group {NFLOG_GROUP} prefix "{_prefix("block", NEVER_LIST)}" drop',
         f'        meta l4proto udp log group {NFLOG_GROUP} prefix "{_prefix("block", UDP_DROP)}" drop',
         *deny_rules,
-        f"        meta skuid {PROXY_UID} ip daddr @allow4 accept",
+        f"        meta mark {PROXY_MARK:#x} ip daddr @allow4 accept",
         *allow_rules,
         f'        log group {NFLOG_GROUP} prefix "{_prefix("block", RuleId("builtin:default_drop"))}" drop',
         "    }",
@@ -198,6 +202,15 @@ def render_pg_init() -> str:
         'ALTER DATABASE :"db" OWNER TO :"app";',
         "REVOKE ALL ON DATABASE :\"db\" FROM PUBLIC;",
         "SQL",
+        "",
+    ])
+
+
+def render_pg_hba() -> str:
+    """The image's entrypoint skips initdb once PG_VERSION exists, so POSTGRES_INITDB_ARGS never reaches an old volume."""
+    return "\n".join([
+        "local all all scram-sha-256",
+        "host all all 127.0.0.1/32 scram-sha-256",
         "",
     ])
 
@@ -265,8 +278,8 @@ def render_compose(
         gate_mounts.append(_bind(upstream_ca, UPSTREAM_CA_IN_GATE))
         gate_cmd += ["--upstream-ca", str(UPSTREAM_CA_IN_GATE)]
     artex_caps: dict = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
-    if profile.needs_net_raw:
-        artex_caps["cap_add"] = ["NET_RAW"]
+    if profile.cap_add:
+        artex_caps["cap_add"] = sorted(profile.cap_add)
     ca_target = profile.trust_bundles[0]
     return {
         "name": f"artex-{engagement_id}",
@@ -275,7 +288,7 @@ def render_compose(
                 "image": gate_image,
                 "command": gate_cmd,
                 "cap_drop": ["ALL"],
-                "cap_add": ["NET_ADMIN", "SETUID", "SETGID"],
+                "cap_add": ["NET_ADMIN", "SETUID", "SETGID", "KILL"],
                 "security_opt": ["no-new-privileges:true"],
                 "sysctls": {"net.ipv6.conf.all.disable_ipv6": "1"},
                 "dns": ["127.0.0.1"],
@@ -283,6 +296,7 @@ def render_compose(
                 "ports": [f"{console_bind}:{profile.console_port}:{profile.console_port}"],
                 "volumes": gate_mounts,
                 "tmpfs": ["/run/gate"],
+                "depends_on": {"audit-writer": {"condition": "service_healthy"}},
                 "healthcheck": {
                     "test": ["CMD", "python", "-m", "proxy.gate", "health", "--socket", str(proxy_socket), "--rules-sha", rules_sha],
                     "interval": "5s", "timeout": "3s", "retries": 6,
@@ -310,13 +324,19 @@ def render_compose(
             },
             "postgres": {
                 "image": profile.postgres_image,
-                "command": ["postgres", "-c", "listen_addresses=127.0.0.1"],
+                "command": ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", f"hba_file={PG_HBA_IN_IMAGE}"],
                 "network_mode": "service:gate",
                 "env_file": [str(layout.secrets / "postgres.env")],
+                "environment": {"POSTGRES_INITDB_ARGS": "--auth-host=scram-sha-256 --auth-local=scram-sha-256"},
                 "cap_drop": ["ALL"],
                 "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
                 "security_opt": ["no-new-privileges:true"],
-                "volumes": ["pgdata:/var/lib/postgresql/data", _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE)],
+                "volumes": [
+                    "pgdata:/var/lib/postgresql/data",
+                    _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE),
+                    _bind(layout.config / PG_HBA_NAME, PG_HBA_IN_IMAGE),
+                ],
+                "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-q"], "interval": "5s", "timeout": "3s", "retries": 12},
                 "depends_on": {"gate": {"condition": "service_healthy"}},
                 "restart": "no",
             },
@@ -331,7 +351,7 @@ def render_compose(
                 "depends_on": {
                     "gate": {"condition": "service_healthy"},
                     "audit-writer": {"condition": "service_healthy"},
-                    "postgres": {"condition": "service_started"},
+                    "postgres": {"condition": "service_healthy"},
                 },
                 "restart": "no",
             },
@@ -370,4 +390,5 @@ def build_stack_spec(
         deny_all_nft=render_deny_all(),
         ulogd_conf=render_ulogd_conf(),
         pg_init=render_pg_init(),
+        pg_hba=render_pg_hba(),
     )

@@ -21,7 +21,7 @@ from compose.effects import ServiceStatus  # noqa: E402
 from compose.image import ProfileMissing  # noqa: E402
 from compose.lifecycle import HostConfig, ProvisionError  # noqa: E402
 from compose.spec import PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
-from scope.model import Hostname  # noqa: E402
+from scope.model import PROXY_MARK, Hostname  # noqa: E402
 from stream.events import read_events  # noqa: E402
 from tests.support import GOLDEN, IMAGE, LLM_URL, PINS, ROOT, concrete_manifest, example_plan, make_profile  # noqa: E402
 
@@ -74,6 +74,11 @@ class RenderedFiles(unittest.TestCase):
         self.assertEqual(self.artex(uid=4242)["user"], "4242:4242")
         self.assertNotEqual(self.artex()["user"].split(":")[0], str(PROXY_UID))
 
+    def test_artex_keeps_only_the_capabilities_its_profile_adds_back(self):
+        self.assertEqual(self.artex()["cap_drop"], ["ALL"])
+        self.assertNotIn("cap_add", self.artex())
+        self.assertEqual(self.artex(cap_add=("SETUID", "CHOWN"))["cap_add"], ["CHOWN", "SETUID"])
+
     def test_the_sandbox_is_required_and_turbo_is_off_whatever_the_profile_says(self):
         env = self.artex()["environment"]
         self.assertEqual((env["ARTEX_SANDBOX"], env["ARTEX_TURBO"]), ("required", "off"))
@@ -90,6 +95,7 @@ class RenderedFiles(unittest.TestCase):
                     {"ARTEX_LANDLOCK": "off"}, {"HTTPS_PROXY": "http://evil"}, {"ARTEX_LLM_API_KEY": "inline"}],
             "secret_env": [{"ARTEX_SANDBOX": "off"}, {"ARTEX_TURBO": "on"}, {"LD_PRELOAD": "/x"}],
             "ca_env": [("ARTEX_SANDBOX",), ("LD_PRELOAD",)],
+            "cap_add": [("NET_ADMIN",), ("NET_RAW",), ("SYS_ADMIN",), ("SETUID", "SYS_PTRACE")],
         }
         for field, values in bad.items():
             for value in values:
@@ -121,6 +127,22 @@ class RenderedFiles(unittest.TestCase):
         self.assertIn("NOSUPERUSER", init)
         self.assertIn("NOCREATEROLE", init)
         self.assertNotIn("artex_admin", init)
+
+    def test_the_gate_starts_only_after_the_audit_writer_is_healthy(self):
+        import yaml
+        doc = yaml.safe_load(fixed_spec().compose_yaml)
+        self.assertEqual(doc["services"]["gate"]["depends_on"], {"audit-writer": {"condition": "service_healthy"}})
+        self.assertIn("healthcheck", doc["services"]["audit-writer"])
+
+    def test_postgres_authenticates_from_a_scram_only_file_whatever_the_volume_holds(self):
+        import yaml
+        spec = fixed_spec()
+        pg = yaml.safe_load(spec.compose_yaml)["services"]["postgres"]
+        hba = next(v for v in pg["volumes"] if isinstance(v, dict) and v["source"].endswith("/pg_hba.conf"))
+        self.assertTrue(hba["read_only"])
+        self.assertEqual(pg["command"][-2:], ["-c", f"hba_file={hba['target']}"])
+        rules = [l.split() for l in spec.files["pg_hba.conf"].splitlines()]
+        self.assertEqual(rules, [["local", "all", "all", "scram-sha-256"], ["host", "all", "all", "127.0.0.1/32", "scram-sha-256"]])
 
     def test_a_rule_id_too_long_for_nflog_is_refused_not_truncated(self):
         from manifest.load import parse
@@ -160,20 +182,26 @@ class NftNeverListAndUdp(unittest.TestCase):
 
     def test_never_list_and_udp_drop_come_before_every_allow(self):
         first_allow = self.at("ct state new log group 7 prefix \"S:allow:")
-        proxy_allow = self.at(f"meta skuid {PROXY_UID} ip daddr @allow4 accept")
+        proxy_allow = self.at(f"meta mark {PROXY_MARK:#x} ip daddr @allow4 accept")
         for fragment in ("ip daddr @never4", "meta l4proto udp"):
             self.assertLess(self.at(fragment), min(first_allow, proxy_allow), fragment)
         self.assertIn("drop", self.lines[self.at("ip daddr @never4")])
         self.assertIn("builtin:never_list", self.lines[self.at("ip daddr @never4")])
         self.assertIn("builtin:udp_drop", self.lines[self.at("meta l4proto udp")])
 
+    def test_the_proxy_exemption_is_the_mark_and_no_rule_trusts_a_uid(self):
+        text = "\n".join(self.lines)
+        self.assertNotIn("skuid", text)
+        self.assertEqual(text.count(f"meta mark {PROXY_MARK:#x}"), 3)
+        self.assertIn(f"meta mark {PROXY_MARK:#x} return", self.lines[self.at("chain nat_out") + 2:])
+
     def test_the_never_set_holds_the_list_and_the_gateway(self):
         elements = next(l for l in self.lines if l.startswith("elements") and "169.254.0.0/16" in l)
         for net in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "10.200.1.1"):
             self.assertIn(net, elements)
 
-    def test_the_proxy_uid_cannot_open_new_loopback_connections_but_replies_pass(self):
-        drop = self.at(f"meta skuid {PROXY_UID} ip daddr 127.0.0.0/8 ct state new")
+    def test_marked_proxy_flows_cannot_open_new_loopback_connections_but_replies_pass(self):
+        drop = self.at(f"meta mark {PROXY_MARK:#x} ip daddr 127.0.0.0/8 ct state new")
         self.assertLess(drop, self.at('oifname "lo" accept'))
 
     def test_a_plan_without_the_never_list_or_allowing_the_gateway_is_not_rendered(self):
@@ -218,8 +246,11 @@ class FakeDocker:
     def __init__(self):
         self.calls, self.images = [], {}
         self.health = "healthy"
+        self.is_rootless = False
         self.artex_running_polls = 2
         self.bundle = b"-----BEGIN CERTIFICATE-----\nimage-root\n-----END CERTIFICATE-----\n"
+
+    def rootless(self): return self.is_rootless
 
     def image_id(self, ref):
         return self.images.get(ref, "sha256:img" if ref.startswith("artex-gate:") else None)
@@ -249,6 +280,28 @@ class FakeDocker:
 
     def names(self):
         return [c[0] for c in self.calls]
+
+
+class ImageCopy(unittest.TestCase):
+    def test_reading_a_file_out_of_an_image_removes_the_scratch_container_and_its_anonymous_volumes(self):
+        import io
+        import tarfile
+        from compose.effects import Docker
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            info = tarfile.TarInfo("bundle.pem")
+            info.size = 3
+            tar.addfile(info, io.BytesIO(b"pem"))
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append(cmd[1:])
+            out = {"create": b"cid\n", "cp": buf.getvalue()}.get(cmd[1], b"")
+            return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+        self.assertEqual(Docker(runner).copy_from_image("img", "/x/bundle.pem"), b"pem")
+        self.assertEqual(calls[-1], ["rm", "-fv", "cid"])
 
 
 class FakeResolver:
@@ -318,6 +371,15 @@ class Provisioning(ProvisionCase):
         self.assertEqual(self.docker.names().count("up"), 1)
         self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"})
 
+    def test_the_audit_writer_runs_as_the_operator_uid_except_under_a_rootless_daemon_where_that_uid_is_root(self):
+        import yaml
+        for rootless, want in ((False, f"{os.getuid()}:{os.getgid()}"), (True, "0:0")):
+            with self.subTest(rootless=rootless):
+                self.docker.is_rootless = rootless
+                self.provision()
+                compose = yaml.safe_load((self.home / "acme-2026-12/compose.yml").read_text())
+                self.assertEqual(compose["services"]["audit-writer"]["user"], want)
+
     def test_a_resolver_answer_on_the_never_list_or_the_egress_subnet_stops_provisioning_before_anything_starts(self):
         from compose.spec import egress_subnet
         from scope.plan import PlanError
@@ -361,6 +423,12 @@ class Provisioning(ProvisionCase):
         self.docker.health = "healthy"
         self.assertTrue(self.provision().changed)
         self.assertEqual(json.loads((self.home / "acme-2026-12/state.json").read_text())["phase"], "provisioned")
+
+    def test_provision_does_not_finish_while_only_postgres_is_unhealthy(self):
+        original = self.docker.status
+        self.docker.status = lambda f, service: ServiceStatus("running", "starting") if service == "postgres" else original(f, service)
+        with self.assertRaisesRegex(ProvisionError, "Postgres"):
+            self.provision()
 
     def test_a_crash_before_the_stack_is_up_keeps_the_one_manifest_guard(self):
         self.docker.health = "starting"

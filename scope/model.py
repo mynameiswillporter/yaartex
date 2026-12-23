@@ -63,6 +63,7 @@ class RuleId:
         return RuleId(self.pointer + "".join(f"/{escape_pointer(str(t))}" for t in tokens))
 
 
+PROXY_MARK = 0x41525458
 DEFAULT_DROP = RuleId("builtin:default_drop")
 NEVER_LIST = RuleId("builtin:never_list")
 UDP_DROP = RuleId("builtin:udp_drop")

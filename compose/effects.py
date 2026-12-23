@@ -37,6 +37,11 @@ class Docker:
     def _compose(self, compose_file: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         return self._docker("compose", "-f", str(compose_file), "--project-directory", str(compose_file.parent), *args, check=check)
 
+    def rootless(self) -> bool:
+        """Under a rootless daemon the operator's uid is container root, so a bind mount the operator owns is writable only by uid 0."""
+        proc = self._docker("info", "--format", "{{json .SecurityOptions}}", check=False)
+        return "name=rootless" in proc.stdout.decode()
+
     def image_id(self, ref: str) -> str | None:
         proc = self._docker("image", "inspect", "--format", "{{.Id}}", ref, check=False)
         return proc.stdout.decode().strip() if proc.returncode == 0 else None
@@ -54,7 +59,7 @@ class Docker:
         try:
             raw = self._docker("cp", f"{cid}:{path}", "-").stdout
         finally:
-            self._docker("rm", "-f", cid, check=False)
+            self._docker("rm", "-fv", cid, check=False)
         with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
             data = tar.extractfile(tar.getmembers()[0])
             if data is None:

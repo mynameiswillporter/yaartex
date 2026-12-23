@@ -33,6 +33,7 @@ ALLOWED_SECRET_ENV = frozenset({
 ALLOWED_CA_ENV = frozenset({
     "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "AWS_CA_BUNDLE",
 })
+ALLOWED_CAPS = frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"})
 PLAIN_PLACEHOLDERS = ("llm_url", "engagement_id")
 
 
@@ -47,14 +48,17 @@ class ImageProfile:
     generated_secrets: tuple[str, ...]
     supplied_secrets: tuple[str, ...]
     console_port: int
-    needs_net_raw: bool
+    cap_add: tuple[str, ...]
     postgres_image: str
     postgres_app_password_secret: str
 
 
 def check_profile(profile: ImageProfile) -> None:
-    """Every environment key a profile sets must be on an allowlist, and none may be one the wrapper forces. A profile
-    comes from whoever audited a build, and what it can switch off is exactly what containment relies on."""
+    """Every environment key a profile sets must be on an allowlist, and none may be one the wrapper forces. The
+    capabilities it adds back must be on one too, and never NET_ADMIN or NET_RAW, which SO_MARK accepts (socket(7)). A
+    profile comes from whoever audited a build, and what it can switch off is exactly what containment relies on."""
+    if rejected := sorted(set(profile.cap_add) - ALLOWED_CAPS):
+        raise ProfileInvalid(f"cap_add {rejected} is not on the allowlist (compose/image.py)")
     for label, keys, allowed in (
         ("env", profile.env, ALLOWED_ENV), ("secret_env", profile.secret_env, ALLOWED_SECRET_ENV),
         ("ca_env", profile.ca_env, ALLOWED_CA_ENV),
@@ -88,7 +92,7 @@ def parse_profile(raw: Mapping[str, object]) -> ImageProfile:
         generated_secrets=tuple(raw.get("generated_secrets", ())),
         supplied_secrets=tuple(raw.get("supplied_secrets", ())),
         console_port=int(raw["console_port"]),
-        needs_net_raw=bool(raw.get("needs_net_raw", False)),
+        cap_add=tuple(raw.get("cap_add", ())),
         postgres_image=str(raw["postgres_image"]),
         postgres_app_password_secret=str(raw["postgres_app_password_secret"]),
     )

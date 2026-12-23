@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import json
 import ssl
 import sys
@@ -24,7 +26,7 @@ from proxy.gate import PlanError, load_plan, parse_netlog_line  # noqa: E402
 from scope.compile import compile_plan  # noqa: E402
 from scope.model import ClientKind, Hostname  # noqa: E402
 from scope.never import NEVER_NETS  # noqa: E402
-from tests.support import PINS, concrete_manifest, example_plan  # noqa: E402
+from tests.support import GOLDEN, PINS, concrete_manifest, example_plan  # noqa: E402
 
 LOCAL = IP("127.0.0.1")
 APP = Hostname("app.acme.test")
@@ -122,7 +124,7 @@ class ProxyCase(unittest.IsolatedAsyncioTestCase):
         self.gaps = []
         log = DecisionLog(self.client, self.gaps.append)
         self.deps = flow.FlowDeps(
-            self.plan, log, lambda sock: (LOCAL, self.up.port), flow.make_connect(upstream_client_ctx), leaves
+            self.plan, log, lambda sock: (LOCAL, self.up.port), flow.make_connect(upstream_client_ctx, mark=False), leaves
         )
         self.acceptor = await flow.serve(self.deps, "127.0.0.1", 0)
 
@@ -286,7 +288,7 @@ class ChunkedTrailers(unittest.IsolatedAsyncioTestCase):
         await self.up.start()
         self.client = RecordingClient()
         deps = flow.FlowDeps(plan_for(self.up.port), DecisionLog(self.client, lambda w: None),
-                             lambda s: (LOCAL, self.up.port), flow.make_connect(tls.upstream_context()), {})
+                             lambda s: (LOCAL, self.up.port), flow.make_connect(tls.upstream_context(), mark=False), {})
         self.acceptor = await flow.serve(deps, "127.0.0.1", 0)
         self.addAsyncCleanup(self.close)
 
@@ -345,7 +347,7 @@ class WithTheRealWriter(unittest.IsolatedAsyncioTestCase):
         self.gaps = []
         plan = plan_for(self.up.port)
         deps = flow.FlowDeps(plan, DecisionLog(by["proxy"], self.gaps.append), lambda s: (LOCAL, self.up.port),
-                             flow.make_connect(tls.upstream_context()), {})
+                             flow.make_connect(tls.upstream_context(), mark=False), {})
         self.acceptor = await flow.serve(deps, "127.0.0.1", 0)
         self.addCleanup(self.acceptor.close)
         return by["supervisor"], tmp / "stream.jsonl"
@@ -478,11 +480,11 @@ class FlowVerdicts(ProxyCase):
         self.assertEqual(self.up.hits, [])
 
     async def test_the_dialer_itself_refuses_the_never_list(self):
-        connect = flow.make_connect(tls.upstream_context(), NEVER_NETS)
+        connect = flow.make_connect(tls.upstream_context(), NEVER_NETS, mark=False)
         for ip in ("127.0.0.1", "169.254.169.254"):
             with self.assertRaises(OSError):
                 await connect(IP(ip), self.up.port, None, False)
-        reader, writer = await flow.make_connect(tls.upstream_context(), ())(IP("127.0.0.1"), self.up.port, None, False)
+        reader, writer = await flow.make_connect(tls.upstream_context(), (), mark=False)(IP("127.0.0.1"), self.up.port, None, False)
         writer.close()
 
     async def test_garbage_on_a_governed_port_is_refused(self):
@@ -602,6 +604,51 @@ class GateBits(unittest.TestCase):
         self.assertEqual((allow.verdict.value, allow.target.value, allow.destination), ("allow", "target", "203.0.113.9:53/udp"))
         for junk in ("", "not json", '{"oob.prefix": "X:allow:r"}', '{"oob.prefix": "S:maybe:r", "ip.daddr": "1.1.1.1"}'):
             self.assertIsNone(parse_netlog_line(junk))
+
+    def test_real_ulogd_records_become_network_decisions(self):
+        """Records captured from ulogd 2.0.8 in the gate image, one per protocol and rule."""
+        lines = (GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()
+        got = [(d.destination, d.rule.render()) for d in map(parse_netlog_line, lines)]
+        self.assertEqual(got, [
+            ("198.51.100.7:80/tcp", "builtin:default_drop"), ("198.51.100.10:9999/udp", "builtin:udp_drop"),
+            ("198.51.100.7/icmp", "builtin:default_drop"), ("169.254.169.254:80/tcp", "builtin:never_list"),
+            ("198.51.100.10:8080/tcp", "/scope/app/0"),
+        ])
+        allow = parse_netlog_line(lines[-1])
+        self.assertEqual((allow.verdict.value, allow.target.value, allow.layer.value), ("allow", "target", "network"))
+
+    def test_a_renamed_ulogd_field_halts_the_gate_instead_of_dropping_decisions(self):
+        from proxy.gate import tail
+        renamed = json.loads((GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()[0])
+        renamed["destination_ip"] = renamed.pop("dest_ip")
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "netlog.jsonl"
+                path.write_text("")
+                halts: list[str] = []
+                client = RecordingClient()
+                task = asyncio.ensure_future(tail(path, DecisionLog(client, halts.append), halts.append, max_unparsed=3))
+                await asyncio.sleep(0.1)
+                with open(path, "a") as fh:
+                    fh.write((GOLDEN / "ulogd-2.0.8-records.jsonl").read_text().splitlines()[0] + "\n")
+                    for _ in range(2):
+                        fh.write(json.dumps(renamed) + "\n")
+                    fh.flush()
+                    await asyncio.sleep(0.3)
+                    self.assertEqual(halts, [])
+                    fh.write(json.dumps(renamed) + "\n")
+                    fh.flush()
+                    await asyncio.sleep(0.3)
+                task.cancel()
+                return halts, client.drafts
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            halts, drafts = asyncio.run(scenario())
+        self.assertEqual(err.getvalue().count("unreadable ulogd record"), 3)
+        self.assertEqual(len(halts), 1)
+        self.assertIn("3 ulogd records", halts[0])
+        self.assertEqual([d["rule"] for d in drafts], ["builtin:default_drop"])
 
     def test_netlog_accepts_integer_addresses_and_string_forms(self):
         for key, value in (("ip.daddr", 3325256711), ("ip.daddr.str", "198.51.100.7")):

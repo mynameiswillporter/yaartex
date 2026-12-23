@@ -1,8 +1,7 @@
 """Gate entrypoint. A root supervisor owns the nft ruleset; the proxy worker runs as an unprivileged uid.
 
 supervisor: load rules, start ulogd and the worker, then wait. Any of worker exit, SIGTERM/SIGUSR1 (the kill switch) or
-the time-box deadline replaces the ruleset with deny-all and exits. The worker holds no nft capability, so a bug in the
-proxy cannot widen egress, and a dead proxy cannot leave the allowlist open.
+the time-box deadline replaces the ruleset with deny-all and exits. A dead proxy cannot leave the allowlist open.
 """
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ import sys
 import time
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Callable
 
 from audit.client import AuditUnavailable, EventClient
 from proxy import dns, flow, tls
@@ -33,6 +33,7 @@ READY = Path("/run/gate/ready")
 NETLOG = Path("/run/gate/netlog.jsonl")
 PROXY_PORT = 15001
 DNS_PORT = 5353
+MAX_UNPARSED_RECORDS = 3
 
 
 def load_plan(path: Path, expected_digest: str) -> ScopePlan:
@@ -53,16 +54,17 @@ def _first(rec: dict, *keys: str):
 
 
 def parse_netlog_line(line: str) -> Decision | None:
-    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Address fields are
-    accepted as dotted strings or as integers, since ulogd's JSON output has differed on that."""
+    """One ulogd2 JSON record from an nft `log group 7 prefix "S:<allow|block>:<rule>"` rule. Ulogd 2.0.8 as packaged by
+    Debian names the fields `dest_ip` and `dest_port`; the dotted `ip.daddr` and `tcp.dport` forms are kept for builds
+    that use them, with the address as a string or an integer."""
     try:
         rec = json.loads(line)
         marker, verdict, rule = rec["oob.prefix"].strip().split(":", 2)
-        addr = _first(rec, "ip.daddr", "ip.daddr.str")
+        addr = _first(rec, "dest_ip", "ip.daddr", "ip.daddr.str")
         addr = str(IPv4Address(addr)) if isinstance(addr, int) else str(IPv4Address(str(addr)))
         proto_no = int(rec.get("ip.protocol", 0))
         proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(proto_no, str(proto_no))
-        port = rec.get("tcp.dport", rec.get("udp.dport", 0))
+        port = rec.get("dest_port", rec.get("tcp.dport", rec.get("udp.dport", 0)))
         dest = f"{addr}:{port}/{proto}" if port else f"{addr}/{proto}"
         if marker != "S":
             return None
@@ -70,6 +72,11 @@ def parse_netlog_line(line: str) -> Decision | None:
         return Decision(dest, target, Layer.NETWORK, Verdict(verdict), RuleId(rule))
     except (KeyError, ValueError, TypeError, AttributeError):
         return None
+
+
+def worker_command(uid: int, *argv: str) -> list[str]:
+    return ["setpriv", f"--reuid={uid}", f"--regid={uid}", "--clear-groups",
+            "--inh-caps=-all,+net_admin", "--ambient-caps=-all,+net_admin", *argv]
 
 
 ULOGD_PLUGINS = ("ulogd_inppkt_NFLOG.so", "ulogd_raw2packet_BASE.so", "ulogd_filter_IP2STR.so", "ulogd_output_JSON.so")
@@ -85,7 +92,8 @@ def ulogd_config(body: str, search_roots: tuple[Path, ...] = (Path("/usr/lib"),)
     raise FileNotFoundError("ulogd's JSON output plugin is not installed in this image")
 
 
-async def tail(path: Path, log_: DecisionLog) -> None:
+async def tail(path: Path, log_: DecisionLog, on_gap: Callable[[str], None], max_unparsed: int = MAX_UNPARSED_RECORDS) -> None:
+    unparsed = 0
     while not path.exists():
         await asyncio.sleep(0.2)
     with open(path, encoding="utf-8") as fh:
@@ -96,8 +104,13 @@ async def tail(path: Path, log_: DecisionLog) -> None:
                 await asyncio.sleep(0.05)
                 continue
             decision = parse_netlog_line(line)
-            if decision is not None:
-                await log_.record_after_the_fact(decision)
+            if decision is None:
+                unparsed += 1
+                print(f"gate: unreadable ulogd record {unparsed} of {max_unparsed}: {line.strip()[:300]}", file=sys.stderr, flush=True)
+                if unparsed >= max_unparsed:
+                    on_gap(f"{unparsed} ulogd records this parser cannot read, so network decisions are missing from the audit stream")
+                continue
+            await log_.record_after_the_fact(decision)
 
 
 async def run_worker(args: argparse.Namespace) -> None:
@@ -110,11 +123,14 @@ async def run_worker(args: argparse.Namespace) -> None:
 
     decisions = DecisionLog(client, on_gap)
     leaves = tls.load_leaves(args.leaf_dir, sorted(plan.app)) if args.leaf_dir else {}
-    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never), leaves)
+    with socket.socket() as probe:
+        flow.mark_socket(probe)
+    connect = flow.make_connect(tls.upstream_context(args.upstream_ca), plan.nets.never, mark=True)
+    deps = flow.FlowDeps(plan, decisions, flow.netfilter_original_dst, connect, leaves)
     acceptor = await flow.serve(deps, "127.0.0.1", PROXY_PORT)
     await dns.serve(plan, decisions, "127.0.0.1", DNS_PORT)
     await client.ping()
-    await asyncio.gather(tail(NETLOG, decisions), acceptor.task)
+    await asyncio.gather(tail(NETLOG, decisions, on_gap), acceptor.task)
 
 
 def supervise(args: argparse.Namespace) -> int:
@@ -126,12 +142,11 @@ def supervise(args: argparse.Namespace) -> int:
     ulogd_conf = READY.parent / "ulogd.conf"
     ulogd_conf.write_text(ulogd_config(args.ulogd_conf.read_text()))
     ulogd = subprocess.Popen(["ulogd", "-c", str(ulogd_conf)])
-    worker = subprocess.Popen(
-        [sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
-         "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
-         *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else [])],
-        user=args.proxy_uid, group=args.proxy_uid,
-    )
+    worker = subprocess.Popen(worker_command(
+        args.proxy_uid, sys.executable, "-m", "proxy.gate", "worker", "--plan", str(args.plan), "--digest", args.digest,
+        "--socket", str(args.socket), *(["--leaf-dir", str(args.leaf_dir)] if args.leaf_dir else []),
+        *(["--upstream-ca", str(args.upstream_ca)] if args.upstream_ca else []),
+    ))
     READY.write_text(hashlib.sha256(rules.encode()).hexdigest())
     stop = []
     for sig in (signal.SIGTERM, signal.SIGUSR1, signal.SIGINT):
@@ -141,6 +156,9 @@ def supervise(args: argparse.Namespace) -> int:
     while worker.poll() is None:
         if stop:
             why = f"operator signal {stop[0]}"
+            break
+        if ulogd.poll() is not None:
+            why = "ulogd exited, so network decisions would leave the audit stream"
             break
         if time.time() >= deadline:
             why = "time box ended"
