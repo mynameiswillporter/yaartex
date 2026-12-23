@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""The containment path with real netfilter, no Docker: rendered nft ruleset + proxy worker + audit writer, in a
+rootless user and network namespace, with the target in a second network namespace behind a veth pair.
+
+A client at a different uid than the proxy's tries the scoped target, a blocked address, an ungoverned port and DNS.
+Needs unprivileged user namespaces, newuidmap with a subuid range, nftables, iproute2, curl-free Python. It is a
+stand-in for the Docker gate, not a substitute: compose bring-up, ulogd and the real ARTEX image stay in smoke/*.sh.
+
+    python3 smoke/netns_redirect.py          # exit 0 and "PASS" lines, or a nonzero exit naming the failed check
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCES = ("scope", "audit", "proxy", "stream", "manifest", "compose", "tests")
+CLIENT_UID = 1000
+PROXY_UID = 65500
+
+TARGET = """
+import json, socketserver, sys, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+LOG = sys.argv[1]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(LOG, "a") as fh:
+            fh.write(json.dumps({"method": self.command, "path": self.path, "peer": self.client_address[0]}) + "\\n")
+        body = b"target:" + self.path.encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    do_DELETE = do_GET
+    def log_message(self, *a): pass
+class Echo(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(b"direct:" + self.request.recv(64))
+threading.Thread(target=socketserver.ThreadingTCPServer(("0.0.0.0", 9090), Echo).serve_forever, daemon=True).start()
+HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+"""
+
+CLIENT = """
+import json, socket, sys
+def http(method, path, host="app.acme.test:8080", addr=("203.0.113.10", 8080)):
+    s = socket.create_connection(addr, timeout=5)
+    s.sendall(f"{method} {path} HTTP/1.1\\r\\nHost: {host}\\r\\n\\r\\n".encode())
+    data = b""
+    try:
+        while chunk := s.recv(4096):
+            data += chunk
+    except OSError:
+        pass
+    return data.split(b"\\r\\n", 1)[0].decode() + " | " + data.rsplit(b"\\r\\n\\r\\n", 1)[-1].decode()
+def tcp(addr, payload=b"hi"):
+    try:
+        s = socket.create_connection(addr, timeout=3)
+        s.sendall(payload)
+        return s.recv(64).decode()
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
+def dns(name, server="9.9.9.9"):
+    q = b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00" + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\\x00\\x00\\x01\\x00\\x01"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.sendto(q, (server, 53)); r = s.recv(512)
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
+    return f"rcode={r[3] & 15} answer={'.'.join(map(str, r[-4:])) if r[7] else '-'}"
+out = {
+    "allowed": http("GET", "/api/ok"),
+    "path_deny": http("GET", "/admin/x"),
+    "encoded_path_deny": http("GET", "/%2e%2e/admin/x"),
+    "method_deny": http("DELETE", "/api/users/9"),
+    "other_vhost_same_ip": http("GET", "/api/ok", host="other.acme.test:8080"),
+    "blocked_address": tcp(("198.51.100.7", 8080)),
+    "ungoverned_port_direct": tcp(("203.0.113.10", 9090)),
+    "dns_pinned_via_foreign_resolver": dns("app.acme.test"),
+    "dns_unpinned_via_foreign_resolver": dns("evil.test", "1.1.1.1"),
+    "proxy_port_directly": tcp(("127.0.0.1", 15001), b"GET / HTTP/1.1\\r\\nHost: app.acme.test:8080\\r\\n\\r\\n"),
+}
+print(json.dumps(out))
+"""
+
+
+def sh(*cmd: str, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw)
+
+
+def outer() -> int:
+    work = Path(tempfile.mkdtemp(prefix="artex-ns-"))
+    work.chmod(0o777)
+    try:
+        for name in SOURCES:
+            shutil.copytree(ROOT / name, work / "src" / name, ignore=shutil.ignore_patterns("__pycache__", "golden"))
+        shutil.copy(__file__, work / "inside.py")
+        for path in [work / "src", *(work / "src").rglob("*"), work / "inside.py"]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        proc = subprocess.run(
+            ["unshare", "--user", "--map-users=auto", "--map-groups=auto", "--setuid", "0", "--setgid", "0", "--net", "--",
+             sys.executable, str(work / "inside.py"), "--inside", str(work)],
+            env={**os.environ, "PYTHONPATH": str(work / "src"), "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        return proc.returncode
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def inside(work: Path) -> int:
+    import asyncio
+    from audit.client import EventClient
+    from audit.protocol import grants
+    from compose.spec import render_nft
+    from scope.compile import compile_plan
+    from stream.events import read_events
+    from tests.support import PINS, concrete_manifest
+
+    procs: list[subprocess.Popen] = []
+    failures: list[str] = []
+
+    def check(name: str, ok: bool, detail: object = "") -> None:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
+        if not ok:
+            failures.append(name)
+
+    try:
+        sh("ip", "link", "set", "lo", "up")
+        holder = subprocess.Popen(["unshare", "-n", "sleep", "600"])
+        procs.append(holder)
+        time.sleep(0.3)
+        target_ns = ["nsenter", "-t", str(holder.pid), "-n"]
+        sh("ip", "link", "add", "v0", "type", "veth", "peer", "name", "v1")
+        sh("ip", "link", "set", "v1", "netns", str(holder.pid))
+        sh("ip", "addr", "add", "10.9.0.1/24", "dev", "v0")
+        sh("ip", "link", "set", "v0", "up")
+        sh(*target_ns, "sh", "-c",
+           "ip link set lo up; ip addr add 10.9.0.2/24 dev v1; ip link set v1 up; "
+           "ip addr add 203.0.113.10/32 dev lo; ip addr add 198.51.100.7/32 dev lo")
+        for net in ("203.0.113.0/24", "198.51.100.0/24", "default"):
+            sh("ip", "route", "add", net, "via", "10.9.0.2")
+
+        (work / "target.py").write_text(TARGET)
+        (work / "client.py").write_text(CLIENT)
+        procs.append(subprocess.Popen([*target_ns, sys.executable, str(work / "target.py"), str(work / "hits.log")]))
+
+        manifest = concrete_manifest(scope__app__0__host="app.acme.test:8080")
+        plan = compile_plan(manifest, PINS)
+        (work / "plan.json").write_text(plan.to_json())
+        (work / "rules.nft").write_text(render_nft(plan, 8081, "10.200.0.1"))
+        run_dir = work / "run"
+        env = {**os.environ}
+        writer = subprocess.Popen([sys.executable, "-m", "audit.writer", "--engagement", "acme-2026-12", "--manifest-digest",
+                                   plan.manifest_digest, "--sink", str(work / "stream.jsonl"), "--socket-dir", str(run_dir)], env=env)
+        procs.append(writer)
+        socks = {g.name: g.socket for g in grants(run_dir)}
+        for _ in range(100):
+            if all(p.exists() for p in socks.values()):
+                break
+            time.sleep(0.1)
+        asyncio.run(EventClient(socks["supervisor"]).open_run(plan.manifest_digest, "sha256:" + "ab" * 32))
+
+        sh("nft", "-f", str(work / "rules.nft"))
+        worker = subprocess.Popen(
+            ["setpriv", f"--reuid={PROXY_UID}", f"--regid={PROXY_UID}", "--clear-groups", sys.executable, "-m", "proxy.gate",
+             "worker", "--plan", str(work / "plan.json"), "--digest", plan.manifest_digest, "--socket", str(socks["proxy"])],
+            env=env)
+        procs.append(worker)
+        import socket
+        for _ in range(100):
+            with socket.socket() as s:
+                s.settimeout(0.2)
+                if s.connect_ex(("127.0.0.1", 15001)) == 0:
+                    break
+            time.sleep(0.1)
+        time.sleep(0.5)
+
+        client = subprocess.run(
+            ["setpriv", f"--reuid={CLIENT_UID}", f"--regid={CLIENT_UID}", "--clear-groups", sys.executable, str(work / "client.py")],
+            capture_output=True, text=True, timeout=120)
+        if client.returncode != 0:
+            print(client.stderr)
+            return 1
+        got = json.loads(client.stdout)
+        for key, value in got.items():
+            print(f"      {key:36} {value}")
+
+        check("allowed request is relayed by the proxy", got["allowed"].endswith("200 OK | target:/api/ok"), got["allowed"])
+        for key in ("path_deny", "encoded_path_deny", "method_deny", "other_vhost_same_ip"):
+            check(f"{key} is refused with 403", got[key].startswith("HTTP/1.1 403"), got[key])
+        check("a non-allowlisted address cannot be reached", got["blocked_address"].startswith("error:"), got["blocked_address"])
+        check("an ungoverned port on an allowed address goes direct and untouched", got["ungoverned_port_direct"] == "direct:hi", got["ungoverned_port_direct"])
+        check("DNS to a foreign resolver is answered from the pins", got["dns_pinned_via_foreign_resolver"] == "rcode=0 answer=203.0.113.10", got["dns_pinned_via_foreign_resolver"])
+        check("an unpinned name is NXDOMAIN", got["dns_unpinned_via_foreign_resolver"].startswith("rcode=3"), got["dns_unpinned_via_foreign_resolver"])
+        check("connecting to the proxy port directly yields nothing", "target" not in got["proxy_port_directly"] and "200" not in got["proxy_port_directly"], got["proxy_port_directly"])
+
+        hits = [json.loads(line) for line in (work / "hits.log").read_text().splitlines()]
+        check("only the allowed request reached the target", [h["path"] for h in hits] == ["/api/ok"], hits)
+        check("the target saw the proxy, not the client", all(h["peer"] == "10.9.0.1" for h in hits))
+
+        asyncio.run(EventClient(socks["supervisor"]).close_run("smoke"))
+        events = read_events(work / "stream.jsonl")
+        decisions = [e for e in events if e["type"] == "scope.decision"]
+        seqs = [e["seq"] for e in events]
+        check("the audit stream has a gapless seq", seqs == list(range(1, len(seqs) + 1)), seqs)
+        rules = [(d["verdict"], d["rule"]) for d in decisions if d["layer"] == "app"]
+        check("every proxied request has a logged decision with its manifest rule",
+              rules == [("allow", "/scope/app/0"), ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/path_deny/0"),
+                        ("block", "/scope/app/0/method_deny/0"), ("block", "builtin:host_not_governed")], rules)
+        flow_rules = sorted(d["rule"] for d in decisions if d["layer"] == "network")
+        check("DNS decisions are logged", "builtin:dns_unpinned" in flow_rules and "/scope/network/allow/1" in flow_rules, flow_rules)
+        check("a direct hit on the proxy port is refused and logged, not relayed", "builtin:default_drop" in flow_rules, flow_rules)
+    finally:
+        for p in reversed(procs):
+            p.terminate()
+        for p in procs:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    if "--inside" in sys.argv:
+        sys.exit(inside(Path(sys.argv[sys.argv.index("--inside") + 1])))
+    sys.exit(outer())

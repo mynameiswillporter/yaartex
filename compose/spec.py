@@ -100,6 +100,8 @@ def _set(name: str, kind: str, elements: list[str], flags: str = "") -> list[str
 
 
 def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
+    """The `out` chain accepts `ip daddr 127.0.0.0/8` as well as `oifname "lo"`: a packet that nat_out redirected still
+    reports its original output interface to the filter hook, so only its rewritten destination shows it is local."""
     allow = sorted({str(n) for n, _, _ in plan.nets.allow}, key=lambda s: (IPv4Address(s.split("/")[0]), s))
     deny = [str(n) for n, _ in plan.nets.deny]
     governed = [f"{ip} . {port}" for ip, port in sorted(plan.nets.governed)]
@@ -131,6 +133,7 @@ def render_nft(plan: ScopePlan, console_port: int, mgmt_gateway: str) -> str:
         "    chain out {",
         "        type filter hook output priority 0; policy drop;",
         '        oifname "lo" accept',
+        "        ip daddr 127.0.0.0/8 accept",
         "        meta nfproto ipv6 drop",
         "        ct state established,related accept",
         *deny_rules,

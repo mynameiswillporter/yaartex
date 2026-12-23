@@ -30,6 +30,7 @@ table inet artex {
     chain out {
         type filter hook output priority 0; policy drop;
         oifname "lo" accept
+        ip daddr 127.0.0.0/8 accept
         meta nfproto ipv6 drop
         ct state established,related accept
         meta skuid 65500 ip daddr @allow4 accept
