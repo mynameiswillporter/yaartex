@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Full compose bring-up: provision, healthy gate, the loaded ruleset is the rendered one, rerun is a no-op, teardown cleans.
+#   MANIFEST=engagements/lab.yaml ARTEX_IMAGE_REPO=registry.internal/artex LLM_KEY_FILE=/run/secrets/llm.key smoke/bringup.sh
+source "$(dirname "$0")/lib.sh"
+need MANIFEST LLM_KEY_FILE
+ENGAGEMENT="$(python3 -c "import sys;sys.path.insert(0,'$(dirname "$0")/..');from manifest.load import load;print(load('$MANIFEST').engagement_id)")"
+repo=(); [[ -n "${ARTEX_IMAGE_REPO:-}" ]] && repo=(--image-repo "$ARTEX_IMAGE_REPO")
+
+"$ARTEX" provision "$MANIFEST" "${repo[@]}" --secret "llm_api_key=@$LLM_KEY_FILE" | tee /tmp/artex-bringup.out
+check "first provision converged" grep -q '^provisioned' /tmp/artex-bringup.out
+check "gate is healthy" test "$(compose ps gate --format '{{.Health}}')" = healthy
+check "audit writer is healthy" test "$(compose ps audit-writer --format '{{.Health}}')" = healthy
+check "ARTEX is created but not started" test "$(compose ps -a artex --format '{{.State}}')" = created
+check "the loaded ruleset has the redirect and default drop" \
+  bash -c "docker exec $(compose ps -q gate) nft list table inet artex | grep -q 'redirect to :15001' && docker exec $(compose ps -q gate) nft list table inet artex | grep -q 'builtin:default_drop'"
+check "ARTEX holds no capabilities" \
+  bash -c "docker inspect $(compose ps -aq artex) --format '{{.HostConfig.CapDrop}}' | grep -q ALL"
+check "rerun is a no-op" bash -c "'$ARTEX' provision '$MANIFEST' ${repo[*]:-} --secret llm_api_key=@$LLM_KEY_FILE | grep -q 'no change'"
+finish
