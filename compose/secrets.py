@@ -9,6 +9,11 @@ from compose.effects import write_atomic
 from compose.image import ImageProfile
 
 
+APP_ROLE = "artex_app"
+ADMIN_ROLE = "artex_admin"
+ADMIN_SECRET = "db_admin_password"
+
+
 class SecretMissing(Exception):
     pass
 
@@ -28,7 +33,7 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
     """Create-if-missing, so a rerun yields the same values."""
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     values: dict[str, str] = {}
-    for name in profile.generated_secrets:
+    for name in (ADMIN_SECRET, *profile.generated_secrets):
         path = directory / name
         if not path.exists():
             write_atomic(path, _secrets.token_hex(24), 0o600)
@@ -44,11 +49,15 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
 
 
 def write_env_files(directory: Path, profile: ImageProfile, values: Mapping[str, str]) -> None:
-    artex = {k: v.format_map(values) for k, v in profile.secret_env.items()}
+    """ARTEX is given the app role's password only. The superuser's lives in postgres.env and nowhere ARTEX can read."""
+    visible = {k: v for k, v in values.items() if k != ADMIN_SECRET}
+    artex = {k: v.format_map({**visible, "db_user": APP_ROLE}) for k, v in profile.secret_env.items()}
     postgres = {
-        "POSTGRES_USER": "artex",
+        "POSTGRES_USER": ADMIN_ROLE,
         "POSTGRES_DB": "artex",
-        "POSTGRES_PASSWORD": values[profile.postgres_password_secret],
+        "POSTGRES_PASSWORD": values[ADMIN_SECRET],
+        "ARTEX_APP_ROLE": APP_ROLE,
+        "ARTEX_APP_PASSWORD": values[profile.postgres_app_password_secret],
     }
     for name, env in (("artex.env", artex), ("postgres.env", postgres)):
         if any("\n" in v for v in env.values()):

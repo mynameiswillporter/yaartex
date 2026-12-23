@@ -22,15 +22,17 @@ from compose.lifecycle import HostConfig, ProvisionError  # noqa: E402
 from compose.spec import PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
 from scope.model import Hostname  # noqa: E402
 from stream.events import read_events  # noqa: E402
-from tests.support import GOLDEN, IMAGE, PINS, ROOT, concrete_manifest, example_plan, make_profile  # noqa: E402
+from tests.support import GOLDEN, IMAGE, LLM_URL, PINS, ROOT, concrete_manifest, example_plan, make_profile  # noqa: E402
 
 FIXED_LAYOUT = Layout(Path("/srv/artex/acme-2026-12"))
+PLAIN_ENV = {"llm_url": LLM_URL, "engagement_id": "acme-2026-12"}
 BUNDLES = {"/etc/ssl/certs/ca-certificates.crt": "0123456789abcdef.pem"}
 
 
 def fixed_spec(plan=None, profile=None, **kw):
     return build_stack_spec(plan or example_plan(), "acme-2026-12", profile or make_profile(), FIXED_LAYOUT,
-                            artex_image="sha256:" + "ab" * 32, gate_image="artex-gate:test", bundle_sources=BUNDLES, **kw)
+                            artex_image="sha256:" + "ab" * 32, gate_image="artex-gate:test", bundle_sources=BUNDLES,
+                            **{"plain_env": PLAIN_ENV, **kw})
 
 
 def golden(case: unittest.TestCase, name: str, got: str):
@@ -61,6 +63,63 @@ class RenderedFiles(unittest.TestCase):
     def test_the_proxy_uid_must_differ_from_arteX_uid(self):
         with self.assertRaisesRegex(RenderError, "exempt"):
             fixed_spec(profile=replace(make_profile(), uid=PROXY_UID))
+
+    def artex(self, **profile_edits):
+        import yaml
+        return yaml.safe_load(fixed_spec(profile=replace(make_profile(), **profile_edits)).compose_yaml)["services"]["artex"]
+
+    def test_artex_is_pinned_to_the_profile_uid_which_is_never_the_exempt_one(self):
+        self.assertEqual(self.artex()["user"], "10001:10001")
+        self.assertEqual(self.artex(uid=4242)["user"], "4242:4242")
+        self.assertNotEqual(self.artex()["user"].split(":")[0], str(PROXY_UID))
+
+    def test_the_sandbox_is_required_and_turbo_is_off_whatever_the_profile_says(self):
+        env = self.artex()["environment"]
+        self.assertEqual((env["ARTEX_SANDBOX"], env["ARTEX_TURBO"]), ("required", "off"))
+        self.assertEqual(self.artex(ca_env=("SSL_CERT_FILE",))["environment"]["ARTEX_SANDBOX"], "required")
+
+    def test_profile_env_placeholders_are_filled_not_rendered_literally(self):
+        env = self.artex(env={"ARTEX_LLM_URL": "{llm_url}", "ARTEX_LLM_MODEL": "{engagement_id}"})["environment"]
+        self.assertEqual((env["ARTEX_LLM_URL"], env["ARTEX_LLM_MODEL"]), (LLM_URL, "acme-2026-12"))
+        self.assertNotIn("{", fixed_spec().compose_yaml.replace("{}", ""))
+
+    def test_a_profile_cannot_set_what_the_wrapper_pins_or_anything_off_the_allowlist(self):
+        bad = {
+            "env": [{"ARTEX_SANDBOX": "off"}, {"ARTEX_TURBO": "on"}, {"ARTEX_ALLOW_UNISOLATED": "1"}, {"ARTEX_DOCKER_SOCK": "/x"},
+                    {"ARTEX_LANDLOCK": "off"}, {"HTTPS_PROXY": "http://evil"}, {"ARTEX_LLM_API_KEY": "inline"}],
+            "secret_env": [{"ARTEX_SANDBOX": "off"}, {"ARTEX_TURBO": "on"}, {"LD_PRELOAD": "/x"}],
+            "ca_env": [("ARTEX_SANDBOX",), ("LD_PRELOAD",)],
+        }
+        for field, values in bad.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(RenderError, "allowlist|pins"):
+                        fixed_spec(profile=replace(make_profile(), **{field: value}))
+
+    def test_profile_parsing_rejects_the_same_keys_before_any_provisioning(self):
+        from compose.image import ProfileInvalid, parse_profile
+        raw = {"digests": [IMAGE], "uid": 10001, "trust_bundles": ["/b"], "console_port": 8081,
+               "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_app_password_secret": "db_password",
+               "env": {"ARTEX_SANDBOX": "off"}}
+        with self.assertRaises(ProfileInvalid):
+            parse_profile(raw)
+        parse_profile({**raw, "env": {"ARTEX_LLM_URL": "{llm_url}"}})
+
+    def test_a_secret_placeholder_in_plain_env_is_an_error_not_a_leak(self):
+        with self.assertRaisesRegex(RenderError, "may only use"):
+            fixed_spec(profile=replace(make_profile(), env={"ARTEX_LLM_MODEL": "{db_password}"}))
+
+    def test_postgres_runs_the_app_role_init_and_cannot_gain_privileges(self):
+        import yaml
+        doc = yaml.safe_load(fixed_spec().compose_yaml)
+        pg = doc["services"]["postgres"]
+        self.assertEqual(pg["security_opt"], ["no-new-privileges:true"])
+        mount = next(v for v in pg["volumes"] if isinstance(v, dict))
+        self.assertEqual((mount["target"], mount["read_only"]), ("/docker-entrypoint-initdb.d/pg-init-app-role.sh", True))
+        init = fixed_spec().files["pg-init-app-role.sh"]
+        self.assertIn("NOSUPERUSER", init)
+        self.assertIn("NOCREATEROLE", init)
+        self.assertNotIn("artex_admin", init)
 
     def test_a_rule_id_too_long_for_nflog_is_refused_not_truncated(self):
         from manifest.load import parse
@@ -225,9 +284,9 @@ class ProvisionCase(unittest.TestCase):
         import yaml
         raw = {"digests": [IMAGE], "uid": 10001, "trust_bundles": ["/etc/ssl/certs/ca-certificates.crt"],
                "ca_env": ["SSL_CERT_FILE"], "env": {"ARTEX_LLM_URL": "{llm_url}"},
-               "secret_env": {"DATABASE_URL": "postgres://artex:{db_password}@127.0.0.1:5432/artex", "ARTEX_LLM_API_KEY": "{llm_api_key}"},
+               "secret_env": {"DATABASE_URL": "postgres://{db_user}:{db_password}@127.0.0.1:5432/artex", "ARTEX_LLM_API_KEY": "{llm_api_key}"},
                "generated_secrets": ["db_password"], "supplied_secrets": ["llm_api_key"], "console_port": 8081,
-               "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_password_secret": "db_password"}
+               "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_app_password_secret": "db_password"}
         (profiles / "test.yaml").write_text(yaml.safe_dump(raw))
         self.host = HostConfig(home=self.home, profile_dirs=(profiles,))
         self.docker, self.resolver = FakeDocker(), FakeResolver()
@@ -318,11 +377,32 @@ class Provisioning(ProvisionCase):
     def test_no_secret_value_reaches_the_rendered_stack_or_the_gate_config(self):
         self.provision()
         root = self.home / "acme-2026-12"
-        secret_values = [(root / "secrets/db_password").read_text(), SUPPLIED["llm_api_key"]]
+        secret_values = [(root / "secrets/db_password").read_text(), (root / "secrets/db_admin_password").read_text(),
+                         SUPPLIED["llm_api_key"]]
         rendered = [root / "compose.yml", *(root / "config").iterdir(), root / "provision.json"]
         for path in rendered:
             for value in secret_values:
                 self.assertNotIn(value, path.read_text(), path.name)
+
+    def test_artex_gets_a_non_superuser_role_and_never_the_superuser_password(self):
+        self.provision()
+        secrets_dir = self.home / "acme-2026-12/secrets"
+        admin, app = (secrets_dir / "db_admin_password").read_text(), (secrets_dir / "db_password").read_text()
+        self.assertNotEqual(admin, app)
+        artex_env, pg_env = (secrets_dir / "artex.env").read_text(), (secrets_dir / "postgres.env").read_text()
+        self.assertIn(f"DATABASE_URL=postgres://artex_app:{app}@127.0.0.1:5432/artex", artex_env)
+        for leaked in (admin, "artex_admin"):
+            self.assertNotIn(leaked, artex_env)
+        self.assertIn(f"POSTGRES_USER=artex_admin\n", pg_env)
+        self.assertIn(f"POSTGRES_PASSWORD={admin}\n", pg_env)
+        self.assertIn(f"ARTEX_APP_PASSWORD={app}\n", pg_env)
+        self.assertIn("NOSUPERUSER", (self.home / "acme-2026-12/config/pg-init-app-role.sh").read_text())
+
+    def test_a_profile_cannot_hand_artex_the_superuser_password(self):
+        from compose.image import parse_profile
+        profile = replace(make_profile(), secret_env={"DATABASE_URL": "postgres://u:{db_admin_password}@h/d"})
+        with self.assertRaises(KeyError):
+            secrets.write_env_files(self.dir, profile, {"db_admin_password": "x", "db_password": "y", "llm_api_key": "k"})
 
     def test_image_must_be_present_and_profiled_and_secrets_supplied(self):
         self.docker.images.clear()

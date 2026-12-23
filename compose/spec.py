@@ -9,7 +9,7 @@ from typing import Mapping
 
 import yaml
 
-from compose.image import ImageProfile
+from compose.image import FORCED_ENV, ImageProfile, ProfileInvalid, check_profile, render_env
 from scope.model import NEVER_LIST, RuleId, UDP_DROP
 from scope.never import NEVER_NETS, overlapping
 from scope.plan import ScopePlan
@@ -23,6 +23,8 @@ IN_GATE = Path("/etc/artex")
 LEAF_IN_GATE = Path("/etc/artex-leaf")
 UPSTREAM_CA_IN_GATE = Path("/etc/artex-upstream-ca.pem")
 SOCKET_DIR = Path("/run/audit")
+PG_INIT_NAME = "pg-init-app-role.sh"
+PG_INIT_IN_IMAGE = Path("/docker-entrypoint-initdb.d") / PG_INIT_NAME
 
 
 class RenderError(ValueError):
@@ -59,6 +61,7 @@ class StackSpec:
     rules_nft: str
     deny_all_nft: str
     ulogd_conf: str
+    pg_init: str
 
     @property
     def files(self) -> dict[str, str]:
@@ -68,6 +71,7 @@ class StackSpec:
             "rules.nft": self.rules_nft,
             "deny-all.nft": self.deny_all_nft,
             "ulogd.conf": self.ulogd_conf,
+            PG_INIT_NAME: self.pg_init,
         }
 
     @property
@@ -183,6 +187,21 @@ def render_deny_all() -> str:
     ])
 
 
+def render_pg_init() -> str:
+    """Runs once, as the Postgres superuser, on an empty data directory. ARTEX gets a role that owns its database and
+    nothing cluster-wide, so a SQL injection or a rogue tool call cannot COPY ... PROGRAM its way out of the container."""
+    return "\n".join([
+        "#!/bin/sh",
+        'psql -v ON_ERROR_STOP=1 -v app="$ARTEX_APP_ROLE" -v pw="$ARTEX_APP_PASSWORD" -v db="$POSTGRES_DB" \\',
+        '  --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<\'SQL\'',
+        "CREATE ROLE :\"app\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'pw';",
+        'ALTER DATABASE :"db" OWNER TO :"app";',
+        "REVOKE ALL ON DATABASE :\"db\" FROM PUBLIC;",
+        "SQL",
+        "",
+    ])
+
+
 def render_ulogd_conf(log_path: str = "/run/gate/netlog.jsonl") -> str:
     """Stack body only. The gate prepends `plugin=` lines for whatever directory the image installed ulogd's plugins in."""
     return "\n".join([
@@ -218,9 +237,15 @@ def render_compose(
     uid: int,
     gid: int,
     rules_sha: str,
+    plain_env: Mapping[str, str],
 ) -> dict:
     if profile.uid == PROXY_UID:
         raise RenderError("the ARTEX uid equals the proxy uid, which would exempt ARTEX from the redirect")
+    try:
+        check_profile(profile)
+        env = render_env(profile, plain_env)
+    except ProfileInvalid as exc:
+        raise RenderError(str(exc)) from exc
     subnet, gateway = egress_subnet(engagement_id)
     digest = plan.manifest_digest
     proxy_socket = SOCKET_DIR / "proxy" / "audit.sock"
@@ -290,16 +315,18 @@ def render_compose(
                 "env_file": [str(layout.secrets / "postgres.env")],
                 "cap_drop": ["ALL"],
                 "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
-                "volumes": ["pgdata:/var/lib/postgresql/data"],
+                "security_opt": ["no-new-privileges:true"],
+                "volumes": ["pgdata:/var/lib/postgresql/data", _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE)],
                 "depends_on": {"gate": {"condition": "service_healthy"}},
                 "restart": "no",
             },
             "artex": {
                 "image": artex_image,
                 "network_mode": "service:gate",
+                "user": f"{profile.uid}:{profile.uid}",
                 **artex_caps,
                 "env_file": [str(layout.secrets / "artex.env")],
-                "environment": {**{k: ca_target for k in profile.ca_env}, **profile.env},
+                "environment": {**{k: ca_target for k in profile.ca_env}, **env, **FORCED_ENV},
                 "volumes": [_bind(layout.bundles / bundle_sources[p], p) for p in profile.trust_bundles],
                 "depends_on": {
                     "gate": {"condition": "service_healthy"},
@@ -327,13 +354,14 @@ def build_stack_spec(
     upstream_ca: Path | None = None,
     uid: int = 1000,
     gid: int = 1000,
+    plain_env: Mapping[str, str],
 ) -> StackSpec:
     _, gateway = egress_subnet(engagement_id)
     rules = render_nft(plan, profile.console_port, gateway)
     compose = render_compose(
         plan, engagement_id, profile, layout, artex_image=artex_image, gate_image=gate_image,
         bundle_sources=bundle_sources, console_bind=console_bind, upstream_ca=upstream_ca, uid=uid, gid=gid,
-        rules_sha=hashlib.sha256(rules.encode()).hexdigest(),
+        rules_sha=hashlib.sha256(rules.encode()).hexdigest(), plain_env=plain_env,
     )
     return StackSpec(
         plan_json=plan.to_json(),
@@ -341,4 +369,5 @@ def build_stack_spec(
         rules_nft=rules,
         deny_all_nft=render_deny_all(),
         ulogd_conf=render_ulogd_conf(),
+        pg_init=render_pg_init(),
     )

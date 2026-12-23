@@ -125,8 +125,8 @@ def provision(
     pins = _ensure_pins(layout, m, resolver or Resolver())
     plan = compile_plan(m, pins, reserved=[IPv4Network(egress_subnet(m.engagement_id)[0])])
     values = secrets_mod.ensure(layout.secrets, profile, supplied_secrets)
-    values = {**values, "llm_url": m.llm_url, "engagement_id": m.engagement_id}
-    secrets_mod.write_env_files(layout.secrets, profile, values)
+    plain_env = {"llm_url": m.llm_url, "engagement_id": m.engagement_id}
+    secrets_mod.write_env_files(layout.secrets, profile, {**values, **plain_env})
 
     ca = pki.ensure_ca(layout.root / "ca", sorted(plan.app), m.time_box[1], now())
     for name in plan.app:
@@ -141,7 +141,7 @@ def provision(
     spec = build_stack_spec(
         plan, m.engagement_id, profile, layout, artex_image=ref, gate_image=ensure_gate_image(docker),
         bundle_sources=bundle_sources, console_bind=host.console_bind, upstream_ca=host.upstream_ca,
-        uid=os.getuid(), gid=os.getgid(),
+        uid=os.getuid(), gid=os.getgid(), plain_env=plain_env,
     )
     changed = _write_spec(layout, spec)
     write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())

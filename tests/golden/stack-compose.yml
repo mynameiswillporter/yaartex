@@ -124,8 +124,14 @@ services:
     - FOWNER
     - SETGID
     - SETUID
+    security_opt:
+    - no-new-privileges:true
     volumes:
     - pgdata:/var/lib/postgresql/data
+    - type: bind
+      source: /srv/artex/acme-2026-12/config/pg-init-app-role.sh
+      target: /docker-entrypoint-initdb.d/pg-init-app-role.sh
+      read_only: true
     depends_on:
       gate:
         condition: service_healthy
@@ -133,6 +139,7 @@ services:
   artex:
     image: sha256:abababababababababababababababababababababababababababababababab
     network_mode: service:gate
+    user: 10001:10001
     cap_drop:
     - ALL
     security_opt:
@@ -142,7 +149,9 @@ services:
     environment:
       SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
       REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
-      ARTEX_LLM_URL: '{llm_url}'
+      ARTEX_LLM_URL: https://llm.vendor.example/v1
+      ARTEX_SANDBOX: required
+      ARTEX_TURBO: 'off'
     volumes:
     - type: bind
       source: /srv/artex/acme-2026-12/bundles/0123456789abcdef.pem

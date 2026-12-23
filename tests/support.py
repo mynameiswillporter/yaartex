@@ -60,11 +60,11 @@ def make_profile():
         "trust_bundles": ["/etc/ssl/certs/ca-certificates.crt"],
         "ca_env": ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"],
         "env": {"ARTEX_LLM_URL": "{llm_url}"},
-        "secret_env": {"DATABASE_URL": "postgres://artex:{db_password}@127.0.0.1:5432/artex", "ARTEX_LLM_API_KEY": "{llm_api_key}"},
+        "secret_env": {"DATABASE_URL": "postgres://{db_user}:{db_password}@127.0.0.1:5432/artex", "ARTEX_LLM_API_KEY": "{llm_api_key}"},
         "generated_secrets": ["db_password"],
         "supplied_secrets": ["llm_api_key"],
         "console_port": 8081,
         "needs_net_raw": False,
         "postgres_image": "postgres@sha256:" + "cd" * 32,
-        "postgres_password_secret": "db_password",
+        "postgres_app_password_secret": "db_password",
     })
