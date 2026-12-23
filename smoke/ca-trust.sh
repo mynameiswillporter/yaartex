@@ -6,9 +6,12 @@
 #   ENGAGEMENT=... APP_HOST=app.acme.test CHECK_CMD='curl -sS -o /dev/null https://app.acme.test/' smoke/ca-trust.sh
 source "$(dirname "$0")/lib.sh"
 need ENGAGEMENT APP_HOST
+open_run
+failed_handshakes() { grep -cE 'tls_intercept_failed|http_malformed' "$ARTEX_HOME/$ENGAGEMENT/audit/stream.jsonl" || true; }
+before="$(failed_handshakes)"
 CHECK_CMD="${CHECK_CMD:-curl -sS -o /dev/null https://$APP_HOST/ || python3 -c \"import urllib.request;urllib.request.urlopen('https://$APP_HOST/')\"}"
 check "ARTEX's TLS client accepts the proxy's leaf for $APP_HOST" \
   compose run --rm --no-deps --entrypoint sh artex -c "$CHECK_CMD"
 sleep 2
-check "no app:tls_intercept_failed was logged for that handshake" bash -c "! grep -q tls_intercept_failed '$ARTEX_HOME/$ENGAGEMENT/audit/stream.jsonl'"
+check "that handshake logged neither app:tls_intercept_failed nor builtin:http_malformed" test "$(failed_handshakes)" = "$before"
 finish
