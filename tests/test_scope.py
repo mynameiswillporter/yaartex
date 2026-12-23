@@ -206,7 +206,6 @@ class RequestVerdictTable(unittest.TestCase):
         self.plan = example_plan()
 
     ROWS = [
-        # label, method, target, verdict, rule
         ("allowed", "GET", "/api/users/9", "allow", "/scope/app/0"),
         ("method deny", "DELETE", "/api/users/9", "block", "/scope/app/0/method_deny/0"),
         ("method deny lowercase", "delete", "/api/users/9", "block", "/scope/app/0/method_deny/0"),

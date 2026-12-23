@@ -273,7 +273,11 @@ async def _refuse(log: DecisionLog, writer: asyncio.StreamWriter, d: Decision, s
 async def _forward(
     head: RequestHead, connect: Connect, reader, writer, ip: IPv4Address, port: int, sni: Hostname | None
 ) -> None:
-    up_reader, up_writer = await connect(ip, port, sni, sni is not None)
+    try:
+        up_reader, up_writer = await connect(ip, port, sni, sni is not None)
+    except OSError:
+        await _reply(writer, "502 Bad Gateway")
+        return
     try:
         up_writer.write(serialize_head(head))
         await up_writer.drain()

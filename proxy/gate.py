@@ -13,13 +13,14 @@ import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from audit.client import EventClient
+from audit.client import AuditUnavailable, EventClient
 from proxy import dns, flow, tls
 from proxy.decisions import DecisionLog
 from scope.model import Decision, Layer, RuleId, TargetClass, Verdict
@@ -151,13 +152,15 @@ def supervise(args: argparse.Namespace) -> int:
 
 
 def health(args: argparse.Namespace) -> int:
-    ok = READY.exists() and READY.read_text() == args.rules_sha
-    if ok:
-        try:
-            asyncio.run(EventClient(args.socket, timeout_s=1).ping())
-        except Exception:
-            ok = False
-    return 0 if ok else 1
+    """Healthy means the rendered ruleset is the loaded one, the proxy is listening, and the audit writer answers."""
+    if not (READY.exists() and READY.read_text() == args.rules_sha):
+        return 1
+    try:
+        socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=1).close()
+        asyncio.run(EventClient(args.socket, timeout_s=1).ping())
+    except (OSError, AuditUnavailable):
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

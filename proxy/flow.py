@@ -17,7 +17,7 @@ from proxy.tls import MAX_PEEK, classify
 from scope.model import Decision, Hostname, Layer, Mitm, Refuse, Splice, TLS_INTERCEPT_FAILED, TargetClass, Verdict
 from scope.plan import ScopePlan
 
-log = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 SO_ORIGINAL_DST = 80
 PEEK_TIMEOUT_S = 5.0
@@ -86,7 +86,7 @@ async def serve_flow(deps: FlowDeps, conn: socket.socket) -> None:
     except (OSError, asyncio.TimeoutError):
         conn.close()
     except Exception:
-        log.exception("flow failed")
+        logger.exception("flow failed")
         conn.close()
 
 
@@ -143,7 +143,7 @@ async def _mitm(deps: FlowDeps, conn: socket.socket, v: Mitm, ip: IPv4Address, p
             raise ssl.SSLError(f"no leaf certificate for {v.host}")
         reader, writer = await _accepted_streams(conn, ctx)
     except (ssl.SSLError, ConnectionError, OSError, asyncio.TimeoutError) as exc:
-        log.info("tls intercept failed for %s: %r", v.host, exc)
+        logger.info("tls intercept failed for %s: %r", v.host, exc)
         await deps.log.record_after_the_fact(
             Decision(f"{v.host}:{port}", TargetClass.TARGET, Layer.APP, Verdict.BLOCK, TLS_INTERCEPT_FAILED)
         )
@@ -163,7 +163,11 @@ async def serve(deps: FlowDeps, host: str, port: int) -> asyncio.AbstractServer:
 
     async def accept_loop() -> None:
         while True:
-            conn, _ = await loop.sock_accept(listener)
+            try:
+                conn, _ = await loop.sock_accept(listener)
+            except OSError:
+                await asyncio.sleep(0.1)
+                continue
             asyncio.ensure_future(serve_flow(deps, conn))
 
     return _Acceptor(listener, asyncio.ensure_future(accept_loop()))

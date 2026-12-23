@@ -249,7 +249,7 @@ def run(
     if m.digest != eng.manifest_digest:
         raise ProvisionError("the stored manifest does not match the provisioned digest")
     if not _services_healthy(docker, eng):
-        raise ProvisionError("the gate or the audit writer is not healthy; refusing to start ARTEX")
+        raise ProvisionError("the gate or the audit writer is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
     deadline = min(m.time_box[1], now() + timedelta(hours=m.wall_clock_h))
     client = EventClient(layout.supervisor_socket)
     try:

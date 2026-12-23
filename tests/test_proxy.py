@@ -213,6 +213,13 @@ class HttpRelay(ProxyCase):
         self.assertEqual(self.up.hits, [])
         self.assertEqual(self.gaps, [])
 
+    async def test_an_allowed_request_to_a_dead_upstream_is_a_502_not_a_hang(self):
+        self.up.server.shutdown()
+        self.up.server.server_close()
+        out = await self.send(get("/api/users"))
+        self.assertTrue(out.startswith(b"HTTP/1.1 502"), out)
+        self.assertEqual(self.client.verdicts(), [("allow", "/scope/app/0")])
+
     async def test_sustained_audit_failure_halts_the_gate(self):
         self.client.fail = True
         for _ in range(3):
