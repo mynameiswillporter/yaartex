@@ -128,6 +128,12 @@ class RenderedFiles(unittest.TestCase):
         self.assertIn("NOCREATEROLE", init)
         self.assertNotIn("artex_admin", init)
 
+    def test_the_gate_starts_only_after_the_audit_writer_is_healthy(self):
+        import yaml
+        doc = yaml.safe_load(fixed_spec().compose_yaml)
+        self.assertEqual(doc["services"]["gate"]["depends_on"], {"audit-writer": {"condition": "service_healthy"}})
+        self.assertIn("healthcheck", doc["services"]["audit-writer"])
+
     def test_postgres_authenticates_from_a_scram_only_file_whatever_the_volume_holds(self):
         import yaml
         spec = fixed_spec()

@@ -296,6 +296,7 @@ def render_compose(
                 "ports": [f"{console_bind}:{profile.console_port}:{profile.console_port}"],
                 "volumes": gate_mounts,
                 "tmpfs": ["/run/gate"],
+                "depends_on": {"audit-writer": {"condition": "service_healthy"}},
                 "healthcheck": {
                     "test": ["CMD", "python", "-m", "proxy.gate", "health", "--socket", str(proxy_socket), "--rules-sha", rules_sha],
                     "interval": "5s", "timeout": "3s", "retries": 6,

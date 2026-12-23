@@ -55,6 +55,9 @@ services:
       read_only: false
     tmpfs:
     - /run/gate
+    depends_on:
+      audit-writer:
+        condition: service_healthy
     healthcheck:
       test:
       - CMD
