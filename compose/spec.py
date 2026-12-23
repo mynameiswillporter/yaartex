@@ -318,6 +318,7 @@ def render_compose(
                 "cap_add": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"],
                 "security_opt": ["no-new-privileges:true"],
                 "volumes": ["pgdata:/var/lib/postgresql/data", _bind(layout.config / PG_INIT_NAME, PG_INIT_IN_IMAGE)],
+                "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-q"], "interval": "5s", "timeout": "3s", "retries": 12},
                 "depends_on": {"gate": {"condition": "service_healthy"}},
                 "restart": "no",
             },
@@ -332,7 +333,7 @@ def render_compose(
                 "depends_on": {
                     "gate": {"condition": "service_healthy"},
                     "audit-writer": {"condition": "service_healthy"},
-                    "postgres": {"condition": "service_started"},
+                    "postgres": {"condition": "service_healthy"},
                 },
                 "restart": "no",
             },

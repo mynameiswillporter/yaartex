@@ -380,6 +380,12 @@ class Provisioning(ProvisionCase):
         self.assertTrue(self.provision().changed)
         self.assertEqual(json.loads((self.home / "acme-2026-12/state.json").read_text())["phase"], "provisioned")
 
+    def test_provision_does_not_finish_while_only_postgres_is_unhealthy(self):
+        original = self.docker.status
+        self.docker.status = lambda f, service: ServiceStatus("running", "starting") if service == "postgres" else original(f, service)
+        with self.assertRaisesRegex(ProvisionError, "Postgres"):
+            self.provision()
+
     def test_a_crash_before_the_stack_is_up_keeps_the_one_manifest_guard(self):
         self.docker.health = "starting"
         with self.assertRaisesRegex(ProvisionError, "unverified"):

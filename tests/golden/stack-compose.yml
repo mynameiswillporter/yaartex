@@ -135,6 +135,16 @@ services:
       source: /srv/artex/acme-2026-12/config/pg-init-app-role.sh
       target: /docker-entrypoint-initdb.d/pg-init-app-role.sh
       read_only: true
+    healthcheck:
+      test:
+      - CMD
+      - pg_isready
+      - -h
+      - 127.0.0.1
+      - -q
+      interval: 5s
+      timeout: 3s
+      retries: 12
     depends_on:
       gate:
         condition: service_healthy
@@ -166,7 +176,7 @@ services:
       audit-writer:
         condition: service_healthy
       postgres:
-        condition: service_started
+        condition: service_healthy
     restart: 'no'
 networks:
   egress:
