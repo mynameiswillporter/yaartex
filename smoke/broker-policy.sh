@@ -102,4 +102,68 @@ out="$(printf '{}' | probe POST "/containers/create?name=artex-worker-probe" --c
 check "(f) a chunked-body create is refused 400" test "$code" = 400
 check "(f) and audited as a broker block request.chunked" broker_has "$base" verdict=block rule=request.chunked
 
+# --- S1: a percent-encoded traversal cannot smuggle one route's path past another route's policy ---
+base="$(stream_len)"
+out="$(probe GET "/networks/artex-x-task-%2f..%2f..%2fversion" </dev/null)"; code="${out%%$'\n'*}"
+check "(g) traversal GET that decodes to /version is refused 403" test "$code" = 403
+check "(g) and audited as a route.unknown block, not a sibling network.inspect allow" \
+  broker_has "$base" verdict=block rule=route.unknown
+
+base="$(stream_len)"
+out="$(probe GET "/networks/x%2f..%2f..%2fcontainers%2f$gate_name%2fjson" </dev/null)"
+code="${out%%$'\n'*}"; body="${out#*$'\n'}"
+check "(h) traversal GET to an unowned container inspect is refused 403" test "$code" = 403
+check "(h) and audited as owner.foreign (the correct ownership rule)" broker_has "$base" verdict=block rule=owner.foreign
+check "(h) the foreign inspect body (its env) never reached the runner" bash -c "[[ '$body' == *broker* && '$body' != *Config* ]]"
+
+base="$(stream_len)"
+out="$(probe DELETE "/networks/x%2f..%2f..%2fcontainers%2f$gate_name" </dev/null)"; code="${out%%$'\n'*}"
+check "(i) traversal DELETE of an unowned sibling container is refused 403" test "$code" = 403
+check "(i) and audited as owner.foreign" broker_has "$base" verdict=block rule=owner.foreign
+check "(i) the gate container survives the refused traversal delete" docker inspect "$gate_cid"
+
+base="$(stream_len)"
+out="$(printf '{"Container":"%s"}' "$(printf 'a%.0s' {1..64})" \
+  | probe POST "/networks/x%2f..%2f..%2fnetworks%2fbridge/connect")"; code="${out%%$'\n'*}"
+check "(j) traversal connect that decodes to the bridge net is refused 403" test "$code" = 403
+check "(j) and audited as network.connect (off-plan network)" broker_has "$base" verdict=block rule=network.connect
+
+# --- S2: bytes past the exec.start framing never ride the hijack unjudged ---
+base="$(stream_len)"
+code="$(python3 - "$SOCK" "$gate_name" <<'PY'
+import asyncio, sys
+sock, victim = sys.argv[1], sys.argv[2]
+async def main():
+    reader, writer = await asyncio.open_unix_connection(sock)
+    body = b'{"Detach":false,"Tty":false}'
+    first = (f"POST /exec/deadbeefdeadbeef/start HTTP/1.1\r\nHost: docker\r\n"
+             f"Connection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\n"
+             f"Content-Length: {len(body)}\r\n\r\n").encode() + body
+    smuggled = (f"DELETE /containers/{victim}?force=true HTTP/1.1\r\n"
+                f"Host: docker\r\nConnection: close\r\n\r\n").encode()
+    writer.write(first + smuggled)   # both in one write, exactly the live-proved vector
+    await writer.drain()
+    raw = await asyncio.wait_for(reader.read(), 10)
+    writer.close()
+    print(raw.split(b" ")[1].decode() if b" " in raw else "000")
+asyncio.run(main())
+PY
+)"
+check "(k) a request pipelined behind the exec.start upgrade is refused 400" test "$code" = 400
+check "(k) and audited as request.pipelined" broker_has "$base" verdict=block rule=request.pipelined
+check "(k) the smuggled delete never ran: the gate container survives" docker inspect "$gate_cid"
+
+# --- O1: network verbs authorize by ownership, not by name-in-plan ---
+base="$(stream_len)"
+out="$(probe DELETE "/networks/$egress_net" </dev/null)"; code="${out%%$'\n'*}"
+check "(l) deleting the shared egress net BY NAME is refused 403" test "$code" = 403
+check "(l) and audited as owner.foreign (it carries no managed-by label)" broker_has "$base" verdict=block rule=owner.foreign
+check "(l) the shared egress net survives the refused delete" docker network inspect "$egress_net"
+
+base="$(stream_len)"
+gate_full="$(docker inspect "$gate_cid" --format '{{.Id}}')"
+out="$(printf '{"Container":"%s"}' "$gate_full" | probe POST "/networks/$egress_net/connect")"; code="${out%%$'\n'*}"
+check "(m) connecting an unowned (foreign) container to the egress net is refused 403" test "$code" = 403
+check "(m) and audited as owner.foreign" broker_has "$base" verdict=block rule=owner.foreign
+
 finish

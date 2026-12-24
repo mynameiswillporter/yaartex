@@ -13,6 +13,7 @@ differs.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Mapping, NewType
 
@@ -22,9 +23,13 @@ RuleId = NewType("RuleId", str)
 
 MANAGED_BY_LABEL = "artex.managed_by"
 MANAGED_BY_VALUE = "artex-runner"
+COMPONENT_LABEL = "artex.component"
+COMPONENT_PROXY = "egress-proxy"
 WORKER_USER = "10001:10001"
 NO_NEW_PRIVILEGES = "no-new-privileges:true"
 KVM_DEVICE = "/dev/kvm"
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,11 @@ _EXEC_KEYS = frozenset({
     "AttachStdout", "AttachStderr", "AttachStdin", "Tty", "User", "WorkingDir", "Env", "Cmd", "Privileged",
 })
 _NETWORK_KEYS = frozenset({"Name", "CheckDuplicate", "Driver", "Internal", "Labels", "Options"})
+_CONNECT_KEYS = frozenset({"Container"})
+# A Devices[] entry the honest runner sends carries exactly these (sandbox/docker.go workerKVMSpec). Any other key, or a
+# case-variant of one, is refused: _device_paths reads PathOnHost alone, so an un-inspected sibling field must not reach
+# the daemon, which folds case and would honour it.
+_DEVICE_KEYS = frozenset({"PathOnHost", "PathInContainer", "CgroupPermissions"})
 
 
 class _Duplicate(ValueError):
@@ -74,12 +84,18 @@ class _Duplicate(ValueError):
 
 
 def _no_dups(pairs: list[tuple[str, object]]) -> dict:
-    seen: dict[str, object] = {}
+    """object_pairs_hook, so it runs on every object at every depth. Keys that collide under casefold are refused, not
+    just byte-identical ones: Go's json decoder folds case and keeps the last value, so a `pathonhost` beside a
+    `PathOnHost` would reach the daemon as the attacker's value while this contract read the honest one."""
+    seen: set[str] = set()
+    result: dict[str, object] = {}
     for key, value in pairs:
-        if key in seen:
+        folded = key.casefold()
+        if folded in seen:
             raise _Duplicate(key)
-        seen[key] = value
-    return seen
+        seen.add(folded)
+        result[key] = value  # keep the original case: the allow-list and check_facts read exact-case keys
+    return result
 
 
 def _parse(raw: bytes, rule_prefix: str) -> dict | Refuse:
@@ -142,7 +158,20 @@ def facts_from_create_body(raw: bytes) -> Facts | Refuse:
         return Refuse(RuleId("create.body"), 400, "HostConfig is not an object")
     if (bad := _unknown(host, _CREATE_HOSTCONFIG, "create", "HostConfig/")) is not None:
         return bad
+    if (bad := _check_devices(host.get("Devices"))) is not None:
+        return bad
     return _facts(obj, host)
+
+
+def _check_devices(value: object) -> Refuse | None:
+    """Each Devices[] entry is an object with keys drawn only from _DEVICE_KEYS. _device_paths inspects PathOnHost and
+    nothing else, so a sibling key the contract never read must not slip through to the case-folding daemon."""
+    for item in value if isinstance(value, list) else ():
+        if not isinstance(item, dict):
+            return Refuse(RuleId("create.devices"), 403, "device entry is not an object")
+        if (bad := _unknown(item, _DEVICE_KEYS, "create", "HostConfig/Devices/")) is not None:
+            return bad
+    return None
 
 
 def _facts(obj: Mapping[str, object], host: Mapping[str, object]) -> Facts:
@@ -240,6 +269,22 @@ def check_network_body(raw: bytes, plan: BrokerPlan) -> Refuse | None:
     if not isinstance(labels, dict) or labels.get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
         return Refuse(RuleId("network.labels"), 403, "missing artex.managed_by=artex-runner")
     return None
+
+
+def check_connect_body(raw: bytes) -> str | Refuse:
+    """POST /networks/{name}/connect. The honest runner attaches a container it just created, by the daemon's immutable
+    id, with a body of exactly {"Container": <id>} (sandbox/docker.go connectNetwork). An EndpointConfig (a DNS alias, a
+    static address) is refused: honest traffic never sends one, and one would let the runner plant an alias on the shared
+    egress net. The id, not a name, closes the connect TOCTOU, since the policy cannot rewrite a body to the resolved id."""
+    obj = _parse(raw, "network")
+    if isinstance(obj, Refuse):
+        return obj
+    if (bad := _unknown(obj, _CONNECT_KEYS, "network", "connect/")) is not None:
+        return bad
+    container = obj.get("Container")
+    if not isinstance(container, str) or not _HEX64.match(container):
+        return Refuse(RuleId("network.connect"), 403, "Container must be a 64-hex container id")
+    return container
 
 
 def check_exec_body(raw: bytes) -> Refuse | None:

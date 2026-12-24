@@ -34,9 +34,15 @@ def _inspect(labels: dict, host_over: dict | None = None) -> dict:
 
 
 MANAGED = _inspect({"artex.managed_by": "artex-runner", "artex.component": "worker"})
+MANAGED_PROXY = _inspect({"artex.managed_by": "artex-runner", "artex.component": "egress-proxy"})
 # Our own infrastructure carries artex-v1.* labels, never the runner's managed-by label (R2).
 INFRA = _inspect({"artex-v1.component": "audit-writer", "artex-v1.engagement": "demo"})
 EXEC_OUTPUT = b"total 0\ndrwx------ worker /workspace\n"
+
+NET_ID = "c" * 64
+# A runner-created per-task net (deletable) and the compose-created shared egress net (never managed-by, not deletable).
+TASK_NET = {"Id": NET_ID, "Name": "artex-demo-task-t1", "Labels": {"artex.managed_by": "artex-runner", "artex.task": "t1"}}
+EGRESS_NET = {"Id": "d" * 64, "Name": "artex-demo-egress", "Labels": {"artex-v1.role": "egress-net", "artex-v1.engagement": "demo"}}
 
 
 class FakeDaemon:
@@ -49,6 +55,7 @@ class FakeDaemon:
         self.stdin_seen = bytearray()
         self.container_json: tuple[int, dict] = (200, MANAGED)
         self.exec_json: tuple[int, dict] = (200, {"ContainerID": GOLDEN_ID})
+        self.network_json: tuple[int, dict] = (200, TASK_NET)
 
     async def start(self) -> None:
         self.server = await asyncio.start_unix_server(self._handle, str(self.path))
@@ -80,6 +87,8 @@ class FakeDaemon:
             return self.exec_json
         if path.startswith("/containers/") and path.endswith("/json"):
             return self.container_json
+        if method == "GET" and path.startswith("/networks/") and not path.endswith("/connect"):
+            return self.network_json
         return 204, None
 
     async def _respond(self, writer: asyncio.StreamWriter, status: int, obj: object) -> None:
@@ -264,6 +273,110 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         out = await _call(self.listen, _req("POST", "/containers/artex-worker-t1/start"))
         self.assertEqual(_status(out), 403)
         self.assertNotIn("POST", [m for m, t in self.daemon.requests if t.endswith("/start")])
+
+    def _recorded(self, verdict: str, rule: str) -> bool:
+        return any(d.fields["verdict"] == verdict and d.fields["rule"] == rule for d in self.audit.events)
+
+    # --- S1: percent-encoded traversal cannot smuggle one route's path past another route's policy ---
+
+    async def test_traversal_get_reaches_version_as_route_unknown(self):
+        out = await _call(self.listen, _req("GET", "/networks/artex-demo-task-%2f..%2f..%2fversion"))
+        self.assertEqual(_status(out), 403)
+        self.assertEqual(self.daemon.requests, [])
+        self.assertTrue(self._recorded("block", "route.unknown"))
+        self.assertFalse(self._recorded("allow", "network.inspect"))
+
+    async def test_traversal_get_leaks_no_foreign_container_inspect(self):
+        self.daemon.container_json = (200, INFRA)
+        out = await _call(self.listen, _req("GET", "/networks/x%2f..%2f..%2fcontainers%2fvictim-gate%2fjson"))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.foreign"))
+        self.assertNotIn(b"audit-writer", out)  # the foreign inspect body was never relayed to the client
+
+    async def test_traversal_delete_of_a_sibling_container_is_refused(self):
+        self.daemon.container_json = (200, INFRA)
+        out = await _call(self.listen, _req("DELETE", "/networks/x%2f..%2f..%2fcontainers%2fvictim-gate"))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.foreign"))
+        self.assertNotIn("DELETE", [m for m, _ in self.daemon.requests])
+
+    async def test_traversal_connect_to_bridge_is_refused(self):
+        body = json.dumps({"Container": GOLDEN_ID}).encode()
+        out = await _call(self.listen, _req("POST", "/networks/x%2f..%2f..%2fnetworks%2fbridge/connect", body=body))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "network.connect"))
+        self.assertNotIn("POST", [m for m, t in self.daemon.requests if t.endswith("/connect")])
+
+    async def test_encoded_query_delimiter_in_path_is_ambiguous(self):
+        out = await _call(self.listen, _req("GET", "/containers/foo%3fbar/json"))
+        self.assertEqual(_status(out), 403)
+        self.assertEqual(self.daemon.requests, [])
+        self.assertTrue(self._recorded("block", "path.ambiguous"))
+
+    # --- S2: bytes past the exec.start framing never ride the hijack unjudged ---
+
+    async def test_pipelined_delete_after_exec_start_is_refused_and_never_forwarded(self):
+        smuggled = _req("DELETE", "/containers/victim-gate?force=true")
+        raw = _req("POST", "/exec/abc/start", body=b'{"Detach":false,"Tty":false}', upgrade=True) + smuggled
+        out = await _call(self.listen, raw)
+        self.assertEqual(_status(out), 400)
+        self.assertTrue(self._recorded("block", "request.pipelined"))
+        self.assertEqual(self.daemon.requests, [])
+
+    # --- O1: network verbs authorize by ownership, not by name-in-plan ---
+
+    async def test_delete_of_the_shared_egress_net_by_name_is_refused(self):
+        self.daemon.network_json = (200, EGRESS_NET)
+        out = await _call(self.listen, _req("DELETE", "/networks/artex-demo-egress"))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.foreign"))
+        self.assertNotIn("DELETE", [m for m, _ in self.daemon.requests])
+
+    async def test_delete_of_an_owned_task_net_redirects_to_the_immutable_id(self):
+        self.daemon.network_json = (200, TASK_NET)
+        out = await _call(self.listen, _req("DELETE", "/networks/artex-demo-task-t1"))
+        self.assertEqual(_status(out), 204)
+        self.assertEqual([t for m, t in self.daemon.requests if m == "DELETE"], [f"/networks/{NET_ID}"])
+
+    async def test_inspect_of_the_shared_egress_net_stays_an_allowed_read(self):
+        self.daemon.network_json = (200, EGRESS_NET)
+        out = await _call(self.listen, _req("GET", "/networks/artex-demo-egress"))
+        self.assertEqual(_status(out), 200)
+        self.assertIn(("GET", "/networks/artex-demo-egress"), self.daemon.requests)
+
+    async def test_connect_of_a_foreign_container_to_egress_is_refused(self):
+        self.daemon.container_json = (200, INFRA)
+        body = json.dumps({"Container": GOLDEN_ID}).encode()
+        out = await _call(self.listen, _req("POST", "/networks/artex-demo-egress/connect", body=body))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.foreign"))
+        self.assertNotIn("POST", [m for m, t in self.daemon.requests if t.endswith("/connect")])
+
+    async def test_connect_of_an_owned_worker_to_egress_is_refused_as_not_a_proxy(self):
+        self.daemon.container_json = (200, MANAGED)  # runner-owned, but component=worker
+        body = json.dumps({"Container": GOLDEN_ID}).encode()
+        out = await _call(self.listen, _req("POST", "/networks/artex-demo-egress/connect", body=body))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.component"))
+
+    async def test_connect_of_the_owned_proxy_to_egress_passes(self):
+        self.daemon.container_json = (200, MANAGED_PROXY)
+        body = json.dumps({"Container": GOLDEN_ID}).encode()
+        out = await _call(self.listen, _req("POST", "/networks/artex-demo-egress/connect", body=body))
+        self.assertEqual(_status(out), 204)
+        self.assertIn(("POST", "/networks/artex-demo-egress/connect"), self.daemon.requests)
+
+    # --- Nit: exec.inspect is ownership-gated, as its contract always claimed ---
+
+    async def test_exec_inspect_of_a_foreign_exec_is_refused(self):
+        self.daemon.container_json = (200, INFRA)
+        out = await _call(self.listen, _req("GET", "/exec/abc/json"))
+        self.assertEqual(_status(out), 403)
+        self.assertTrue(self._recorded("block", "owner.foreign"))
+
+    async def test_exec_inspect_of_an_owned_exec_passes(self):
+        out = await _call(self.listen, _req("GET", "/exec/abc/json"))
+        self.assertEqual(_status(out), 200)
 
 
 class AuditHaltTests(unittest.IsolatedAsyncioTestCase):

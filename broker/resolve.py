@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from broker.contract import MANAGED_BY_LABEL, MANAGED_BY_VALUE, Facts, Refuse, RuleId, facts_from_inspect
-from broker.policy import ContainerId
+from broker.contract import (
+    COMPONENT_LABEL, COMPONENT_PROXY, MANAGED_BY_LABEL, MANAGED_BY_VALUE, Facts, Refuse, RuleId, facts_from_inspect,
+)
+from broker.policy import ContainerId, NetworkId
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _ABSENT = 404
@@ -30,6 +32,14 @@ class Resolver:
     timeout_s: float = 5.0
 
     async def owned_container(self, ref: str) -> ContainerId | Refuse:
+        return await self._owned_container(ref)
+
+    async def owned_proxy(self, ref: str) -> ContainerId | Refuse:
+        """A container that is runner-managed AND the task's egress-proxy. Honest connect attaches only the proxy to the
+        shared egress net, so a runner-owned worker (which would gain direct egress) is not a legal connect target."""
+        return await self._owned_container(ref, component=COMPONENT_PROXY)
+
+    async def _owned_container(self, ref: str, *, component: str | None = None) -> ContainerId | Refuse:
         status, body = await self._get(f"/containers/{quote(ref, safe='')}/json")
         if status == _ABSENT:
             return Refuse(RuleId("target.absent"), 404, ref)
@@ -42,10 +52,32 @@ class Resolver:
         labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
         if labels.get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
             return Refuse(RuleId("owner.foreign"), 403, ref)
+        if component is not None and labels.get(COMPONENT_LABEL) != component:
+            return Refuse(RuleId("owner.component"), 403, ref)
         cid = data.get("Id")
         if not isinstance(cid, str) or not _HEX64.match(cid):
             return Refuse(RuleId("resolve.id"), 403, ref)
         return ContainerId(cid)
+
+    async def owned_network(self, ref: str) -> NetworkId | Refuse:
+        """The daemon's immutable id for a network that carries artex.managed_by=artex-runner. The shared egress net is
+        compose-created with artex-v1.* labels, never the runner's managed-by label, so it is not a legal delete target;
+        only the per-task nets the runner itself created and labelled are. The id closes the delete-by-name TOCTOU."""
+        status, body = await self._get(f"/networks/{quote(ref, safe='')}")
+        if status == _ABSENT:
+            return Refuse(RuleId("target.absent"), 404, ref)
+        if status != 200:
+            return Refuse(RuleId("resolve.inspect"), 403, f"inspect {status}")
+        data = _json(body)
+        if data is None:
+            return Refuse(RuleId("resolve.body"), 403, ref)
+        labels = data.get("Labels") if isinstance(data.get("Labels"), dict) else {}
+        if labels.get(MANAGED_BY_LABEL) != MANAGED_BY_VALUE:
+            return Refuse(RuleId("owner.foreign"), 403, ref)
+        nid = data.get("Id")
+        if not isinstance(nid, str) or not _HEX64.match(nid):
+            return Refuse(RuleId("resolve.id"), 403, ref)
+        return NetworkId(nid)
 
     async def inspect_facts(self, cid: ContainerId) -> Facts | Refuse:
         status, body = await self._get(f"/containers/{quote(cid, safe='')}/json")

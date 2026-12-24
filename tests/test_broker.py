@@ -141,6 +141,31 @@ class ContractViolations(unittest.TestCase):
         raw = b'{"HostConfig":{"CapDrop":["ALL"],"CapDrop":[]}}'
         self.assertEqual(self._rule(raw), "create.duplicate_key")
 
+    def test_case_variant_duplicate_key_is_refused_at_every_depth(self):
+        # Go's decoder folds case and keeps the last value, so a case-variant is a duplicate the contract must catch.
+        raw = b'{"Image":"x","image":"y","HostConfig":{}}'
+        self.assertEqual(self._rule(raw), "create.duplicate_key")
+        raw = b'{"HostConfig":{"capdrop":["ALL"],"CapDrop":[]}}'
+        self.assertEqual(self._rule(raw), "create.duplicate_key")
+
+    def test_device_casefold_dup_cannot_smuggle_a_device_even_with_kvm(self):
+        # The O2 payload: the broker reads exact-case PathOnHost (/dev/kvm) while the daemon would honour the attacker's
+        # last-wins pathonhost (/dev/sda). The case-variant inside the nested device object is refused at parse time, so
+        # it never reaches check_facts, kvm on or off.
+        body = worker_body(Devices=[{
+            "PathOnHost": "/dev/kvm", "pathonhost": "/dev/sda",
+            "PathInContainer": "/dev/kvm", "CgroupPermissions": "rw"}])
+        self.assertEqual(facts_from_create_body(body).rule, "create.duplicate_key")
+
+    def test_unknown_device_subkey_is_refused(self):
+        # A device entry carrying a field _device_paths never inspects must not slip through to the folding daemon.
+        for dev in ({"PathOnHost": "/dev/kvm", "CgroupPermissions": "rwm", "Weight": 500},
+                    {"PathOnHost": "/dev/kvm", "pathincontainer": "/dev/sda"}):
+            with self.subTest(dev=dev):
+                result = facts_from_create_body(worker_body(Devices=[dev]))
+                self.assertIsInstance(result, Refuse)
+                self.assertIn(result.rule, ("create.unknown_field", "create.duplicate_key"))
+
     def test_malformed_body_is_refused(self):
         self.assertEqual(self._rule(b"not json"), "create.body")
         self.assertEqual(self._rule(b"[1,2,3]"), "create.body")
@@ -248,13 +273,21 @@ class RouteTable(unittest.TestCase):
 
 
 class StubResolver:
-    def __init__(self, *, container=None, facts=None, exec_target=None):
+    def __init__(self, *, container=None, facts=None, exec_target=None, proxy=None, network=None):
         self._container = container
         self._facts = facts
         self._exec = exec_target
+        self._proxy = proxy
+        self._network = network
 
     async def owned_container(self, ref):
         return self._container if self._container is not None else Refuse(contract.RuleId("delete.foreign"), 403)
+
+    async def owned_proxy(self, ref):
+        return self._proxy if self._proxy is not None else Refuse(contract.RuleId("owner.component"), 403)
+
+    async def owned_network(self, ref):
+        return self._network if self._network is not None else Refuse(contract.RuleId("owner.foreign"), 403)
 
     async def inspect_facts(self, cid):
         return self._facts
@@ -346,10 +379,45 @@ class Decide(unittest.IsolatedAsyncioTestCase):
     async def test_network_create_and_delete(self):
         ok = call_for("POST", "/networks/create", body=golden("network_create.json"))
         self.assertIsInstance(await self.verdict(ok), Pass)
-        bad = call_for("DELETE", "/networks/artex-demo_runner")
+        # Delete is ownership-gated now: the shared egress net (no managed-by label) resolves to owner.foreign, so a
+        # runner cannot drop it by name and DoS every task.
+        bad = call_for("DELETE", "/networks/artex-demo-egress")
         v = await self.verdict(bad)
         self.assertIsInstance(v, Refuse)
-        self.assertEqual(v.rule, "network.name")
+        self.assertEqual(v.rule, "owner.foreign")
+        # An owned per-task net redirects to the resolved immutable id (delete-by-name TOCTOU closed).
+        nid = policy.NetworkId("b" * 64)
+        good = call_for("DELETE", "/networks/artex-demo-task-t1")
+        v = await self.verdict(good, StubResolver(network=nid))
+        self.assertIsInstance(v, Redirect)
+        self.assertEqual(v.target, f"/networks/{nid}")
+
+    async def test_connect_requires_an_owned_proxy_and_a_plan_network(self):
+        body = json.dumps({"Container": "a" * 64}).encode()
+        # Network outside the plan is refused before the container is even resolved.
+        off_plan = call_for("POST", "/networks/bridge/connect", body=body)
+        v = await self.verdict(off_plan, StubResolver(proxy=CID))
+        self.assertIsInstance(v, Refuse)
+        self.assertEqual(v.rule, "network.connect")
+        # Plan network, owned proxy in the body: allowed.
+        ok = call_for("POST", "/networks/artex-demo-egress/connect", body=body)
+        self.assertIsInstance(await self.verdict(ok, StubResolver(proxy=CID)), Pass)
+        # Plan network, but the body names a non-proxy owned container (a worker): refused.
+        v = await self.verdict(ok, StubResolver(proxy=None))
+        self.assertIsInstance(v, Refuse)
+        self.assertEqual(v.rule, "owner.component")
+        # A body that is not exactly {"Container": <64-hex id>} is refused (no EndpointConfig alias, no bare name).
+        for raw in (b'{"Container":"artex-worker-t1"}', b'{"Container":"a","EndpointConfig":{"Aliases":["x"]}}'):
+            v = await self.verdict(call_for("POST", "/networks/artex-demo-egress/connect", body=raw),
+                                   StubResolver(proxy=CID))
+            self.assertIsInstance(v, Refuse)
+
+    async def test_exec_inspect_is_ownership_gated(self):
+        ok = call_for("GET", "/exec/abc/json")
+        self.assertIsInstance(await self.verdict(ok, StubResolver(exec_target=CID)), Pass)
+        v = await self.verdict(ok, StubResolver(exec_target=None))
+        self.assertIsInstance(v, Refuse)
+        self.assertEqual(v.rule, "exec.foreign")
 
     async def test_decide_builds_a_recordable_event(self):
         call = call_for("POST", "/containers/create", body=golden("worker_create.json"),

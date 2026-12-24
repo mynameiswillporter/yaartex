@@ -33,6 +33,7 @@ from broker.policy import (
 from broker.resolve import Resolver
 from proxy.decisions import FailClosedSink
 from proxy.http1 import Malformed, parse_head, pump, read_head, serialize_head
+from scope.paths import Ambiguous, canonical_segments
 
 MAX_BODY = 1 << 20
 BODY_TIMEOUT_S = 30.0
@@ -93,24 +94,44 @@ async def serve_request(deps: BrokerDeps, reader: asyncio.StreamReader, writer: 
 async def _rule(
     deps: BrokerDeps, head, rawpath: str, query_string: str, reader: asyncio.StreamReader,
 ) -> tuple[Ruling, Route | None, Call | None]:
-    hit = match(head.method, rawpath)
+    # Match on the canonical path the daemon will receive (decoded, dot-resolved), not the raw target: otherwise a
+    # percent-encoded "/" or ".." lets one route's path reach the daemon under another route's policy (S1). Case is kept,
+    # since an honest task id may be mixed-case and the resolver must look the name up as the daemon holds it.
+    try:
+        segments, _ = canonical_segments(rawpath)
+    except Ambiguous as exc:
+        return _block(head.method, rawpath, RuleId("path.ambiguous"), 403, str(exc)[:120]), None, None
+    cpath = "/" + "/".join(segments)
+    hit = match(head.method, cpath)
     if hit is None:
-        return _block(head.method, rawpath, UNKNOWN_ROUTE, 403, rawpath), None, None
+        return _block(head.method, cpath, UNKNOWN_ROUTE, 403, cpath), None, None
     route, params = hit
+    for key, value in params.items():
+        if "%" in value:  # a residual percent means the segment was not fully decoded; '/' cannot survive the split
+            return _block(head.method, cpath, RuleId("path.capture"), 403, f"{key}={value}"), route, None
     if head.chunked:
-        return _block(head.method, rawpath, RuleId("request.chunked"), 400, "Content-Length required"), route, None
+        return _block(head.method, cpath, RuleId("request.chunked"), 400, "Content-Length required"), route, None
     if head.upgrade and not route.stream:
-        return _block(head.method, rawpath, RuleId("request.upgrade"), 403, route.name), route, None
+        return _block(head.method, cpath, RuleId("request.upgrade"), 403, route.name), route, None
     query = parse_qs(query_string, keep_blank_values=True)
     if bad := [key for key in query if key not in QUERY_ALLOW.get(route.name, frozenset())]:
-        return _block(head.method, rawpath, RuleId("query.key"), 403, bad[0]), route, None
+        return _block(head.method, cpath, RuleId("query.key"), 403, bad[0]), route, None
     length = head.body_length or 0
     if length > MAX_BODY:
-        return _block(head.method, rawpath, RuleId("request.too_large"), 413, str(length)), route, None
+        return _block(head.method, cpath, RuleId("request.too_large"), 413, str(length)), route, None
     body = await asyncio.wait_for(reader.readexactly(length), BODY_TIMEOUT_S) if length else b""
-    call = Call(route=route, method=head.method, path=rawpath, query_string=query_string, params=params,
+    if route.stream and _pipelined(reader):
+        # Bytes written past this request's framing before the upgrade would be spliced to the daemon unjudged (S2).
+        return _block(head.method, cpath, RuleId("request.pipelined"), 400, "bytes past the request framing"), route, None
+    call = Call(route=route, method=head.method, path=cpath, query_string=query_string, params=params,
                 query=query, body=body)
     return await decide(call, Deps(plan=deps.plan, resolver=deps.resolver)), route, call
+
+
+def _pipelined(reader: asyncio.StreamReader) -> bool:
+    """Whether the client reader holds bytes beyond the framing already consumed. A hijack splices the client straight to
+    the daemon, so any such bytes must not ride along unjudged."""
+    return bool(getattr(reader, "_buffer", b""))
 
 
 def _block(method: str, path: str, rule: RuleId, status: int, detail: str) -> Ruling:
@@ -132,6 +153,9 @@ async def _execute(
         case Redirect(target=target):
             await _relay(deps, dataclasses.replace(head, path=target), body, reader, writer, hijack=False)
         case Hijack():
+            if _pipelined(reader):  # bytes that arrived while the exec was being resolved: refuse before any daemon byte
+                await _reply(writer, 400, "request.pipelined")
+                return
             await _relay(deps, head, body, reader, writer, hijack=True)
         case _:
             assert_never(verdict)

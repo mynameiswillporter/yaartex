@@ -25,6 +25,15 @@ def normalize_path(target: str) -> str:
     return "/" + "/".join(_fold(seg) for seg in segments)
 
 
+def canonical_segments(target: str) -> tuple[list[str], bool]:
+    """The decoded, dot-resolved, NFKC-normalized, case-preserved path segments, and whether a trailing slash remained.
+    Raises `Ambiguous` when the target has no single reading. These are the exact segments `forward_target` re-encodes,
+    so a caller that matches a route against `"/" + "/".join(segments)` judges the same path the backend receives: no
+    percent-encoded `/` or `..` can smuggle one route's path past a different route's policy. Case is kept, not folded,
+    because an honest task id may carry upper-case letters, and the resolver must look the name up as the daemon holds it."""
+    return _resolve(target)
+
+
 def forward_target(target: str) -> str:
     """The origin-form target the proxy sends upstream: the decided path re-encoded with its case kept, then the query
     untouched. The backend receives the path that was judged, so the two cannot read it differently."""

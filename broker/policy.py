@@ -15,12 +15,13 @@ from enum import StrEnum
 from typing import Awaitable, Callable, Mapping, NewType, Protocol, runtime_checkable
 
 from broker.contract import (
-    Facts, Refuse, RuleId, check_exec_body, check_facts, check_network_body, facts_from_create_body,
+    Facts, Refuse, RuleId, check_connect_body, check_exec_body, check_facts, check_network_body, facts_from_create_body,
 )
 from broker.plan import BrokerPlan
 
 ContainerId = NewType("ContainerId", str)
 ExecId = NewType("ExecId", str)
+NetworkId = NewType("NetworkId", str)
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 UNKNOWN_ROUTE = RuleId("route.unknown")
@@ -94,6 +95,8 @@ class Resolver(Protocol):
     checking the managed-by label. Defined here, implemented in Unit 2 (resolve.py), stubbed in tests."""
 
     async def owned_container(self, ref: str) -> ContainerId | Refuse: ...
+    async def owned_proxy(self, ref: str) -> ContainerId | Refuse: ...
+    async def owned_network(self, ref: str) -> NetworkId | Refuse: ...
     async def inspect_facts(self, cid: ContainerId) -> Facts | Refuse: ...
     async def exec_container(self, exec_id: str) -> ContainerId | Refuse: ...
 
@@ -187,6 +190,17 @@ async def exec_start(call: Call, deps: Deps) -> Ruling:
     return _allow(call, Hijack(), target=exec_id, resolved_id=cid)
 
 
+async def owned_exec(call: Call, deps: Deps) -> Ruling:
+    """GET /exec/{id}/json. Inspect leaks the exec's command and exit, so it is ownership-gated like the container reads:
+    resolve the exec to its container and require that container be runner-managed. Honest ARTEX only inspects execs it
+    created in its own worker."""
+    exec_id = call.params["id"]
+    cid = await deps.resolver.exec_container(exec_id)
+    if isinstance(cid, Refuse):
+        return _block(call, cid, target=exec_id)
+    return _allow(call, Pass(), target=exec_id, resolved_id=cid)
+
+
 async def create_network(call: Call, deps: Deps) -> Ruling:
     if (bad := check_network_body(call.body, deps.plan)) is not None:
         return _block(call, bad)
@@ -194,17 +208,42 @@ async def create_network(call: Call, deps: Deps) -> Ruling:
 
 
 async def connect_network(call: Call, deps: Deps) -> Ruling:
+    """Attach a container to a network. The network stays plan-membership-gated (honest ARTEX attaches its egress-proxy
+    to the shared, unowned egress net). The CONTAINER is authorized by ownership, not by name-in-plan: it must be the
+    runner's own egress-proxy, so the runner cannot attach its worker (direct egress) or a foreign container (an
+    attacker alias) to the shared net. The body is screened to exactly {"Container": <immutable id>}."""
     name = call.params["name"]
     if not deps.plan.network_allowed(name):
         return _block(call, Refuse(RuleId("network.connect"), 403, name), target=name)
-    return _allow(call, Pass(), target=name)
+    container = check_connect_body(call.body)
+    if isinstance(container, Refuse):
+        return _block(call, container, target=name)
+    cid = await deps.resolver.owned_proxy(container)
+    if isinstance(cid, Refuse):
+        return _block(call, cid, target=container)
+    return _allow(call, Pass(), target=name, resolved_id=cid)
 
 
-async def owned_network(call: Call, deps: Deps) -> Ruling:
+async def inspect_network(call: Call, deps: Deps) -> Ruling:
+    """GET /networks/{name}. A read, kept plan-membership-gated like list_read: honest ARTEX inspects the shared egress
+    net (sandbox/docker.go ensureNetwork) as well as its own task nets, so ownership cannot be required here."""
     name = call.params["name"]
     if not deps.plan.network_allowed(name):
         return _block(call, Refuse(RuleId("network.name"), 403, name), target=name)
     return _allow(call, Pass(), target=name)
+
+
+async def delete_network(call: Call, deps: Deps) -> Ruling:
+    """DELETE /networks/{name}. Ownership-gated, not name-in-plan: the network must carry artex.managed_by=artex-runner,
+    so the shared compose-created egress net (labelled artex-v1.*, never managed-by) is not a legal delete target and a
+    runner cannot DoS every task by dropping it. Redirect to the resolved id closes the delete-by-name TOCTOU."""
+    name = call.params["name"]
+    nid = await deps.resolver.owned_network(name)
+    if isinstance(nid, Refuse):
+        return _block(call, nid, target=name)
+    if name == nid:
+        return _allow(call, Pass(), target=name, resolved_id=nid)
+    return _allow(call, Redirect(_redirect_target(call, "name", nid)), target=name, resolved_id=nid)
 
 
 def _owned_verdict(call: Call, ref: str, cid: ContainerId) -> Ruling:
@@ -241,12 +280,12 @@ ROUTES: tuple[Route, ...] = (
     Route("container.delete", "DELETE", "/containers/{id}", W, False, owned_container),
     Route("exec.create", "POST", "/containers/{id}/exec", W, False, exec_create),
     Route("exec.start", "POST", "/exec/{id}/start", W, True, exec_start),
-    Route("exec.inspect", "GET", "/exec/{id}/json", R, False, pass_through),
+    Route("exec.inspect", "GET", "/exec/{id}/json", R, False, owned_exec),
     Route("network.list", "GET", "/networks", R, False, list_read),
-    Route("network.inspect", "GET", "/networks/{name}", R, False, owned_network),
+    Route("network.inspect", "GET", "/networks/{name}", R, False, inspect_network),
     Route("network.create", "POST", "/networks/create", W, False, create_network),
     Route("network.connect", "POST", "/networks/{name}/connect", W, False, connect_network),
-    Route("network.delete", "DELETE", "/networks/{name}", W, False, owned_network),
+    Route("network.delete", "DELETE", "/networks/{name}", W, False, delete_network),
 )
 
 _COMPILED: tuple[tuple[Route, re.Pattern[str]], ...] = tuple((r, r.regex()) for r in ROUTES)
