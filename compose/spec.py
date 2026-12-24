@@ -30,6 +30,12 @@ PG_INIT_IN_IMAGE = Path("/docker-entrypoint-initdb.d") / PG_INIT_NAME
 PG_HBA_NAME = "pg_hba.conf"
 PG_HBA_IN_IMAGE = Path("/etc/artex-postgres") / PG_HBA_NAME
 DOCKER_SOCK_IN_RUNNER = Path("/var/run/docker.sock")
+DOCKER_SOCK_IN_BROKER = Path("/var/run/docker.sock")
+BROKER_PLAN_NAME = "broker-plan.json"
+BROKER_PLAN_IN_BROKER = IN_GATE / BROKER_PLAN_NAME
+BROKER_RUN = Path("/run/broker")
+BROKER_SOCK_IN_BROKER = BROKER_RUN / "docker.sock"
+BROKER_AUDIT_SOCKET = SOCKET_DIR / "broker" / "audit.sock"
 DATA_IN_PANEL = Path("/app/data")
 TASKS_IN_RUNNER = DATA_IN_PANEL / "tasks"
 AUDIT_IN_RUNNER = DATA_IN_PANEL / "egress-audit"
@@ -78,6 +84,7 @@ class StackSpec:
     ulogd_conf: str
     pg_init: str
     pg_hba: str
+    broker_plan_json: str
 
     @property
     def files(self) -> dict[str, str]:
@@ -89,6 +96,7 @@ class StackSpec:
             "ulogd.conf": self.ulogd_conf,
             PG_INIT_NAME: self.pg_init,
             PG_HBA_NAME: self.pg_hba,
+            BROKER_PLAN_NAME: self.broker_plan_json,
         }
 
     @property
@@ -323,6 +331,7 @@ def render_compose(
     if profile.cap_add:
         artex_caps["cap_add"] = sorted(profile.cap_add)
     ca_target = profile.trust_bundles[0]
+    broker_sock_host = layout.run / "broker-sock" / "docker.sock"
     return {
         "name": f"artex-{engagement_id}",
         "services": {
@@ -410,6 +419,32 @@ def render_compose(
                 },
                 "restart": "no",
             },
+            "broker": {
+                "image": gate_image,
+                "command": [
+                    "python", "-m", "broker.service", "supervise",
+                    "--plan", str(BROKER_PLAN_IN_BROKER), "--digest", digest,
+                    "--socket", str(BROKER_SOCK_IN_BROKER), "--docker-socket", str(DOCKER_SOCK_IN_BROKER),
+                    "--audit-socket", str(BROKER_AUDIT_SOCKET),
+                ],
+                "network_mode": "none",
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "read_only": True,
+                "volumes": [
+                    _bind(docker_sock, DOCKER_SOCK_IN_BROKER, read_only=False),
+                    _bind(layout.config, IN_GATE),
+                    _bind(layout.run / "broker-sock", BROKER_RUN, read_only=False),
+                    _bind(layout.run / "broker", SOCKET_DIR / "broker", read_only=False),
+                ],
+                "depends_on": {"audit-writer": {"condition": "service_healthy"}},
+                "healthcheck": {
+                    "test": ["CMD", "python", "-m", "broker.service", "health", "--socket", str(BROKER_SOCK_IN_BROKER),
+                             "--audit-socket", str(BROKER_AUDIT_SOCKET)],
+                    "interval": "5s", "timeout": "3s", "retries": 6,
+                },
+                "restart": "no",
+            },
             "artex-runner": {
                 "image": profile.runner_image,
                 "networks": {"runner": {"ipv4_address": str(topo.runner)}},
@@ -429,11 +464,14 @@ def render_compose(
                 "cap_add": ["CHOWN"],
                 "security_opt": ["no-new-privileges:true"],
                 "volumes": [
-                    _bind(docker_sock, DOCKER_SOCK_IN_RUNNER, read_only=False),
+                    _bind(broker_sock_host, DOCKER_SOCK_IN_RUNNER, read_only=False),
                     _bind(layout.tasks, TASKS_IN_RUNNER, read_only=False),
                     _bind(layout.egress_audit, AUDIT_IN_RUNNER, read_only=False),
                 ],
-                "depends_on": {"gate": {"condition": "service_healthy"}},
+                "depends_on": {
+                    "gate": {"condition": "service_healthy"},
+                    "broker": {"condition": "service_healthy"},
+                },
                 "healthcheck": {
                     "test": ["CMD-SHELL", f'curl -fsS -H "Authorization: Bearer $$ARTEX_RUNNER_TOKEN" http://127.0.0.1:{RUNNER_PORT}/v1/health'],
                     "interval": "5s", "timeout": "3s", "retries": 12,
@@ -462,6 +500,8 @@ def build_stack_spec(
     plain_env: Mapping[str, str],
     docker_sock: Path = Path("/var/run/docker.sock"),
 ) -> StackSpec:
+    from broker.plan import BrokerPlan
+
     rules = render_nft(plan, profile.console_port, topology_for(engagement_id))
     compose = render_compose(
         plan, engagement_id, profile, layout, artex_image=artex_image, gate_image=gate_image,
@@ -476,4 +516,5 @@ def build_stack_spec(
         ulogd_conf=render_ulogd_conf(),
         pg_init=render_pg_init(),
         pg_hba=render_pg_hba(),
+        broker_plan_json=BrokerPlan.derive(plan, engagement_id, profile, layout).to_json(),
     )

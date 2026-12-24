@@ -7,4 +7,5 @@ COPY scope scope
 COPY audit audit
 COPY proxy proxy
 COPY stream stream
+COPY broker broker
 ENV PYTHONPATH=/opt/artex PYTHONUNBUFFERED=1

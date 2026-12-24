@@ -20,7 +20,7 @@ from compose import cli, lifecycle, secrets  # noqa: E402
 from compose.effects import ServiceStatus  # noqa: E402
 from compose.image import ProfileMissing  # noqa: E402
 from compose.lifecycle import HostConfig, ProvisionError  # noqa: E402
-from compose.spec import PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
+from compose.spec import DOCKER_SOCK_IN_RUNNER, PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
 from compose.topology import topology_for  # noqa: E402
 from scope.model import PROXY_MARK, Hostname  # noqa: E402
 from stream.events import read_events  # noqa: E402
@@ -166,6 +166,20 @@ class RenderedFiles(unittest.TestCase):
         for volume in doc["services"]["artex"]["volumes"]:
             self.assertEqual(volume["read_only"], not volume["target"].startswith("/app/data"))
         self.assertNotIn("proxy", " ".join(v["source"] for v in artex["volumes"]))
+
+    def test_only_the_broker_mounts_the_real_docker_socket_and_the_runner_mounts_the_filtered_one(self):
+        import yaml
+        real = "/host/real-docker.sock"
+        services = yaml.safe_load(fixed_spec(docker_sock=Path(real)).compose_yaml)["services"]
+        mounts_real = [name for name, svc in services.items()
+                       if any(isinstance(v, dict) and v["source"] == real for v in svc.get("volumes", []))]
+        self.assertEqual(mounts_real, ["broker"], "exactly one service may hold the real daemon socket")
+        self.assertFalse(next(v for v in services["broker"]["volumes"] if v["source"] == real)["read_only"])
+        runner = services["artex-runner"]["volumes"]
+        self.assertFalse(any(v["source"] == real for v in runner), "the runner must not see the real socket")
+        sock = next(v for v in runner if v["target"] == str(DOCKER_SOCK_IN_RUNNER))
+        self.assertTrue(sock["source"].endswith("/run/broker-sock/docker.sock"))
+        self.assertEqual(services["artex-runner"]["depends_on"]["broker"], {"condition": "service_healthy"})
 
     def test_the_audit_sockets_are_not_mounted_into_artex(self):
         import yaml

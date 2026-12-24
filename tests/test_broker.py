@@ -298,15 +298,13 @@ class Decide(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(v, Refuse)
         self.assertEqual(v.rule, "create.name")
 
-    async def test_list_requires_the_managed_filter(self):
-        bare = call_for("GET", "/containers/json")
-        self.assertIsInstance(await self.verdict(bare), Refuse)
-        filt = call_for("GET", "/containers/json",
-                        query={"filters": [json.dumps({"label": ["artex.managed_by=artex-runner"]})]})
-        self.assertIsInstance(await self.verdict(filt), Pass)
-        mapenc = call_for("GET", "/networks",
-                          query={"filters": [json.dumps({"label": {"artex.managed_by=artex-runner": True}})]})
-        self.assertIsInstance(await self.verdict(mapenc), Pass)
+    async def test_list_reads_pass_with_or_without_a_filter(self):
+        for call in (
+            call_for("GET", "/containers/json"),
+            call_for("GET", "/networks"),
+            call_for("GET", "/networks", query={"filters": [json.dumps({"label": ["artex.managed_by=artex-runner"]})]}),
+        ):
+            self.assertIsInstance(await self.verdict(call), Pass)
 
     async def test_start_redirects_a_name_to_the_resolved_id(self):
         call = call_for("POST", "/containers/artex-worker-t1/start")

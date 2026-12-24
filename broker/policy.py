@@ -9,15 +9,13 @@ executor that runs these verdicts is service.py (Unit 2); this module only decid
 """
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Awaitable, Callable, Mapping, NewType, Protocol, runtime_checkable
 
 from broker.contract import (
-    Facts, MANAGED_BY_LABEL, MANAGED_BY_VALUE, Refuse, RuleId, check_exec_body, check_facts, check_network_body,
-    facts_from_create_body,
+    Facts, Refuse, RuleId, check_exec_body, check_facts, check_network_body, facts_from_create_body,
 )
 from broker.plan import BrokerPlan
 
@@ -124,28 +122,16 @@ def _redirect_target(call: Call, param: str, value: str) -> str:
     return path + (f"?{call.query_string}" if call.query_string else "")
 
 
-def _has_managed_filter(call: Call) -> bool:
-    """A list request must carry a label filter pinning our managed-by label, in either encoding Docker accepts:
-    {"label":["artex.managed_by=artex-runner"]} or {"label":{"artex.managed_by=artex-runner":true}}."""
-    wanted = f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE}"
-    for raw in call.query.get("filters", []):
-        try:
-            label = json.loads(raw).get("label")
-        except (ValueError, AttributeError):
-            continue
-        values = label.keys() if isinstance(label, dict) else label
-        if isinstance(values, (list, tuple, type({}.keys()))) and wanted in values:
-            return True
-    return False
-
-
 async def pass_through(call: Call, deps: Deps) -> Ruling:
     return _allow(call, Pass())
 
 
-async def list_managed(call: Call, deps: Deps) -> Ruling:
-    if not _has_managed_filter(call):
-        return _block(call, Refuse(RuleId(f"{call.route.name}.filter"), 403, "a managed-by label filter is required"))
+async def list_read(call: Call, deps: Deps) -> Ruling:
+    """GET /containers/json and GET /networks forward unchanged. A list is a read that carries no Config.Env secret (those
+    leak only through single-resource inspect, which stays ownership-gated) and names no resource the runner can act on
+    (start, exec, delete, connect and inspect are each ownership-gated). The runner must also discover the compose-created
+    egress network, which is intentionally not labelled managed-by so the runner reuses rather than owns it, so a managed-by
+    filter cannot be required here."""
     return _allow(call, Pass())
 
 
@@ -248,7 +234,7 @@ R, W = Effect.READ, Effect.MUTATE
 ROUTES: tuple[Route, ...] = (
     Route("ping", "GET", "/_ping", R, False, pass_through),
     Route("info", "GET", "/info", R, False, pass_through),
-    Route("container.list", "GET", "/containers/json", R, False, list_managed),
+    Route("container.list", "GET", "/containers/json", R, False, list_read),
     Route("container.create", "POST", "/containers/create", W, False, create_container),
     Route("container.start", "POST", "/containers/{id}/start", W, False, start_container),
     Route("container.inspect", "GET", "/containers/{id}/json", R, False, owned_container),
@@ -256,7 +242,7 @@ ROUTES: tuple[Route, ...] = (
     Route("exec.create", "POST", "/containers/{id}/exec", W, False, exec_create),
     Route("exec.start", "POST", "/exec/{id}/start", W, True, exec_start),
     Route("exec.inspect", "GET", "/exec/{id}/json", R, False, pass_through),
-    Route("network.list", "GET", "/networks", R, False, list_managed),
+    Route("network.list", "GET", "/networks", R, False, list_read),
     Route("network.inspect", "GET", "/networks/{name}", R, False, owned_network),
     Route("network.create", "POST", "/networks/create", W, False, create_network),
     Route("network.connect", "POST", "/networks/{name}/connect", W, False, connect_network),

@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from compose.spec import Layout
-from compose.image import ImageProfile
-from compose.topology import topology_for
 from scope.model import Digest, parse_digest
 from scope.plan import ScopePlan
+
+if TYPE_CHECKING:
+    from compose.image import ImageProfile
+    from compose.spec import Layout
 
 WIRE_VERSION = 1
 
@@ -46,7 +48,10 @@ class BrokerPlan:
         plan: ScopePlan, engagement_id: str, profile: ImageProfile, layout: Layout, *, kvm: bool = False,
     ) -> "BrokerPlan":
         """The one place the contract is computed, from the same inputs render_compose uses. compose.spec calls this and
-        writes the result beside the other rendered files; nothing re-types these constants."""
+        writes the result beside the other rendered files; nothing re-types these constants. compose is imported here, not
+        at module load, so the broker image (which runs load_plan, never derive) need not carry the renderer."""
+        from compose.topology import topology_for
+
         topo = topology_for(engagement_id)
         return BrokerPlan(
             manifest_digest=plan.manifest_digest,
