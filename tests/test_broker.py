@@ -194,6 +194,18 @@ class InspectContract(unittest.TestCase):
         from_daemon = facts_from_inspect(self._inspect())
         self.assertEqual(check_facts(from_body, plan_for()), check_facts(from_daemon, plan_for()))
 
+    def test_captured_rootless_inspect_passes_and_a_mutation_refuses(self):
+        """A real GET /containers/{id}/json from rootless Docker 29. Config.Image comes back as the exact sha256 id the
+        create body sent (no tag/digest normalization), and NetworkMode/Binds verbatim, so the start-time check passes an
+        honest container. A single mutated field refuses."""
+        captured = json.loads(golden("worker_inspect.json"))
+        self.assertEqual(captured["Config"]["Image"], WORKER_IMG)
+        honest = facts_from_inspect(captured)
+        self.assertIsInstance(honest, Facts)
+        self.assertIsNone(check_facts(honest, plan_for()))
+        captured["HostConfig"]["CapAdd"] = ["SYS_ADMIN"]
+        self.assertEqual(check_facts(facts_from_inspect(captured), plan_for()).rule, "create.cap_add")
+
 
 class RouteTable(unittest.TestCase):
     def test_fifteen_routes_each_with_a_policy_and_a_unique_identity(self):
