@@ -85,11 +85,22 @@ start_artex() {
   [[ "$(compose ps -a artex --format '{{.State}}')" == running ]]
 }
 
-host_iptables() {
+daemon_ns() {
   if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then
-    nsenter -t "$(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dockerd-rootless/child_pid")" -U -n --preserve-credentials iptables "$@"
+    nsenter -t "$(cat "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dockerd-rootless/child_pid")" -U -n --preserve-credentials "$@"
   else
-    iptables "$@"
+    "$@"
   fi
 }
+host_iptables() { daemon_ns iptables "$@"; }
+host_ip6tables() { daemon_ns ip6tables "$@"; }
 host_fence_holds() { host_iptables -S DOCKER-USER | grep -q -- "-i $1 .*-j DROP"; }
+# Every rule topology.fence_rules installs: FORWARD and INPUT, under iptables and ip6tables.
+host_fence_all_present() {
+  local bridge="$1" bin chain
+  for bin in host_iptables host_ip6tables; do
+    for chain in DOCKER-USER INPUT; do
+      "$bin" -S "$chain" | grep -q -- "-i $bridge .*--comment artex-$ENGAGEMENT .*-j DROP" || return 1
+    done
+  done
+}

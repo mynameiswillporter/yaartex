@@ -291,8 +291,8 @@ class FakeDocker:
 
 class FakeFence:
     def __init__(self): self.rules, self.calls = set(), []
-    def ensure(self, rule): self.calls.append(("ensure", rule)); self.rules.add(rule)
-    def remove(self, rule): self.calls.append(("remove", rule)); self.rules.discard(rule)
+    def ensure(self, rules): self.calls.append(("ensure", rules)); self.rules.update(rules)
+    def remove(self, rules): self.calls.append(("remove", rules)); self.rules.difference_update(rules)
 
 
 class ImageCopy(unittest.TestCase):
@@ -378,7 +378,7 @@ class Provisioning(ProvisionCase):
         self.assertIn("sk-test-key", (root / "secrets/artex.env").read_text())
         self.assertEqual([c for c in self.docker.calls if c[0] == "up"],
                          [("up", ("gate",)), ("up", tuple(lifecycle.SERVICES_UP))])
-        self.assertEqual(self.fence.rules, {TOPO.fence_rule})
+        self.assertEqual(self.fence.rules, set(TOPO.fence_rules))
 
         before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"}
         second = self.provision(secrets={})

@@ -44,9 +44,16 @@ class Topology:
         }
 
     @property
-    def fence_rule(self) -> tuple[str, ...]:
-        """`! -o` spares frames bridged within the egress network, which pass FORWARD on a host with br_netfilter loaded."""
-        return ("DOCKER-USER", "-i", self.bridge, "!", "-o", self.bridge, "-m", "comment", "--comment", f"artex-{self.engagement_id}", "-j", "DROP")
+    def fence_rules(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """The backstop for a task proxy that gained NET_ADMIN and addresses host-side frames past the gate. Each entry is
+        the binary that installs the rule and the rule itself. FORWARD closes frames routed through the daemon host; INPUT
+        closes frames addressed to the daemon host's own stack, whose chain policy is ACCEPT. Both run under iptables and
+        ip6tables because the egress bridge carries v6 with forwarding on. `! -o` spares frames bridged within the egress
+        network, which pass FORWARD on a host with br_netfilter loaded; INPUT is terminal delivery and takes no `-o`."""
+        tag = ("-m", "comment", "--comment", f"artex-{self.engagement_id}", "-j", "DROP")
+        forward = ("DOCKER-USER", "-i", self.bridge, "!", "-o", self.bridge, *tag)
+        inbound = ("INPUT", "-i", self.bridge, *tag)
+        return tuple((binary, rule) for binary in ("iptables", "ip6tables") for rule in (forward, inbound))
 
     def egress_network(self) -> dict:
         """Pre-created by compose, so the runner finds it and reuses it as it is (sandbox/docker.go ensureNetwork returns

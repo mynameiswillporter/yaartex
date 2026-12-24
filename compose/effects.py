@@ -131,23 +131,28 @@ class HostFence:
         pid = ((runtime_dir or Path(os.environ["XDG_RUNTIME_DIR"])) / "dockerd-rootless" / "child_pid").read_text().strip()
         return cls(runner, ("nsenter", "-t", pid, "-U", "-n", "--preserve-credentials"))
 
-    def _iptables(self, flag: str, rule: tuple[str, ...], check: bool = True) -> subprocess.CompletedProcess:
+    def _apply(self, binary: str, flag: str, rule: tuple[str, ...], check: bool = True) -> subprocess.CompletedProcess:
         chain, *rest = rule
-        proc = self._run([*self._enter, "iptables", flag, chain, *rest], capture_output=True)
+        proc = self._run([*self._enter, binary, flag, chain, *rest], capture_output=True)
         if check and proc.returncode != 0:
-            raise DockerError(f"iptables {flag} {chain} failed: {proc.stderr.decode(errors='replace').strip()}")
+            raise DockerError(f"{binary} {flag} {chain} failed: {proc.stderr.decode(errors='replace').strip()}")
         return proc
 
-    def holds(self, rule: tuple[str, ...]) -> bool:
-        return self._iptables("-C", rule, check=False).returncode == 0
+    def _holds(self, binary: str, rule: tuple[str, ...]) -> bool:
+        return self._apply(binary, "-C", rule, check=False).returncode == 0
 
-    def ensure(self, rule: tuple[str, ...]) -> None:
-        if not self.holds(rule):
-            self._iptables("-I", rule)
+    def holds(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> bool:
+        return all(self._holds(binary, rule) for binary, rule in rules)
 
-    def remove(self, rule: tuple[str, ...]) -> None:
-        while self.holds(rule):
-            self._iptables("-D", rule)
+    def ensure(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+        for binary, rule in rules:
+            if not self._holds(binary, rule):
+                self._apply(binary, "-I", rule)
+
+    def remove(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+        for binary, rule in rules:
+            while self._holds(binary, rule):
+                self._apply(binary, "-D", rule)
 
 
 class Resolver:

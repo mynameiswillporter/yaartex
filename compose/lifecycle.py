@@ -170,11 +170,11 @@ def provision(
          f"method scoped",) if wide else ()
     )
     if prior and prior["spec_hash"] == spec.spec_hash and _services_healthy(docker, eng):
-        fence.ensure(topo.fence_rule)
+        fence.ensure(topo.fence_rules)
         return ProvisionResult(eng, False, notes)
 
     docker.up(eng.compose_file, ["gate"])
-    fence.ensure(topo.fence_rule)
+    fence.ensure(topo.fence_rules)
     docker.up(eng.compose_file, SERVICES_UP)
     docker.create(eng.compose_file, "artex")
     _wait_healthy(docker, eng, wait_s, sleep)
@@ -294,7 +294,7 @@ def run(
         raise ProvisionError("the stored manifest does not match the provisioned digest")
     if not _services_healthy(docker, eng):
         raise ProvisionError("the gate, the audit writer, Postgres or the runner is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
-    fence.ensure(topology_for(eng.id).fence_rule)
+    fence.ensure(topology_for(eng.id).fence_rules)
     deadline = min(m.time_box[1], now() + timedelta(hours=m.wall_clock_h))
     client = EventClient(layout.supervisor_socket)
     try:
@@ -367,7 +367,7 @@ def teardown(
         gate_image = yaml.safe_load(eng.compose_file.read_text())["services"]["gate"]["image"]
         docker.down(eng.compose_file)
         docker.force_remove(eng.layout.data, gate_image)
-    fence.remove(topo.fence_rule)
+    fence.remove(topo.fence_rules)
     kept = _copy_evidence(eng, evidence_dir, unclosed)
     _remove_tree(eng.layout.root)
     return kept

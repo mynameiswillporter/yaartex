@@ -55,10 +55,19 @@ class TopologyShape(unittest.TestCase):
         self.assertTrue(TOPO.runner_network()["internal"])
         self.assertNotIn("internal", TOPO.wan_network())
 
-    def test_the_host_fence_drops_what_enters_forwarding_from_the_egress_bridge_only(self):
-        rule = TOPO.fence_rule
-        self.assertEqual((rule[0], rule[1], rule[2], rule[-2:]), ("DOCKER-USER", "-i", TOPO.bridge, ("-j", "DROP")))
-        self.assertEqual(rule[3:6], ("!", "-o", TOPO.bridge))
+    def test_the_host_fence_drops_from_the_egress_bridge_on_forward_and_input_in_both_families(self):
+        rules = TOPO.fence_rules
+        self.assertEqual(
+            [(binary, rule[0]) for binary, rule in rules],
+            [("iptables", "DOCKER-USER"), ("iptables", "INPUT"), ("ip6tables", "DOCKER-USER"), ("ip6tables", "INPUT")],
+        )
+        for _binary, rule in rules:
+            self.assertEqual((rule[1], rule[2], rule[-2:]), ("-i", TOPO.bridge, ("-j", "DROP")))
+            self.assertIn(f"artex-{TOPO.engagement_id}", rule)
+            if rule[0] == "DOCKER-USER":
+                self.assertEqual(rule[3:6], ("!", "-o", TOPO.bridge))
+            else:
+                self.assertNotIn("-o", rule)
 
 
 class RenderedWiring(unittest.TestCase):
@@ -211,36 +220,60 @@ class RouterClaim(unittest.TestCase):
 
 
 class HostFenceCommands(unittest.TestCase):
+    @staticmethod
+    def _binary(cmd):
+        i = next(j for j, a in enumerate(cmd) if a in ("iptables", "ip6tables"))
+        return cmd[i], cmd[i + 1]
+
     def fence(self, held, rootless=False):
         calls = []
 
         def run(cmd, **kw):
             calls.append(cmd)
-            flag = cmd[cmd.index("iptables") + 1]
+            _binary, flag = self._binary(cmd)
             rc = 0 if flag != "-C" or held else 1
             return subprocess.CompletedProcess(cmd, rc, b"", b"")
         fence = HostFence(run, ("nsenter", "-t", "7", "-U", "-n", "--preserve-credentials") if rootless else ())
         return fence, calls
 
-    def test_ensure_inserts_once_and_not_when_the_rule_is_already_there(self):
+    def test_ensure_inserts_each_missing_rule_once_dispatching_both_binaries(self):
         fence, calls = self.fence(held=False)
-        fence.ensure(TOPO.fence_rule)
-        self.assertEqual([c[c.index("iptables") + 1] for c in calls], ["-C", "-I"])
+        fence.ensure(TOPO.fence_rules)
+        self.assertEqual([self._binary(c) for c in calls], [
+            ("iptables", "-C"), ("iptables", "-I"), ("iptables", "-C"), ("iptables", "-I"),
+            ("ip6tables", "-C"), ("ip6tables", "-I"), ("ip6tables", "-C"), ("ip6tables", "-I"),
+        ])
         fence, calls = self.fence(held=True)
-        fence.ensure(TOPO.fence_rule)
-        self.assertEqual([c[c.index("iptables") + 1] for c in calls], ["-C"])
+        fence.ensure(TOPO.fence_rules)
+        self.assertEqual([self._binary(c)[1] for c in calls], ["-C"] * len(TOPO.fence_rules))
+
+    def test_remove_drains_every_copy_of_every_rule_in_both_families(self):
+        deletes: dict = {}
+
+        def run(cmd, **kw):
+            binary, flag = self._binary(cmd)
+            key = (binary, tuple(cmd[cmd.index(flag) + 1:]))
+            if flag == "-D":
+                deletes[key] = deletes.get(key, 0) + 1
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            held = deletes.get(key, 0) < 2
+            return subprocess.CompletedProcess(cmd, 0 if held else 1, b"", b"")
+        HostFence(run).remove(TOPO.fence_rules)
+        self.assertEqual(len(deletes), len(TOPO.fence_rules))
+        self.assertEqual(set(deletes.values()), {2})
 
     def test_a_rootless_daemons_rules_are_reached_through_its_namespace(self):
         fence, calls = self.fence(held=True, rootless=True)
-        fence.holds(TOPO.fence_rule)
+        fence.holds(TOPO.fence_rules)
         self.assertEqual(calls[0][:2], ["nsenter", "-t"])
         self.assertEqual(calls[0][calls[0].index("iptables"):][:3], ["iptables", "-C", "DOCKER-USER"])
+        self.assertIn("ip6tables", [self._binary(c)[0] for c in calls])
 
     def test_a_failed_insert_is_an_error_not_a_silent_no_fence(self):
         def run(cmd, **kw):
             return subprocess.CompletedProcess(cmd, 1, b"", b"Permission denied")
         with self.assertRaisesRegex(DockerError, "Permission denied"):
-            HostFence(run).ensure(TOPO.fence_rule)
+            HostFence(run).ensure(TOPO.fence_rules)
 
     def test_for_daemon_reads_the_rootless_daemons_pid(self):
         import tempfile
