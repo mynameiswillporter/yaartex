@@ -209,6 +209,64 @@ services:
       artex-runner:
         condition: service_healthy
     restart: 'no'
+  broker:
+    image: artex-gate:test
+    command:
+    - python
+    - -m
+    - broker.service
+    - supervise
+    - --plan
+    - /etc/artex/broker-plan.json
+    - --digest
+    - sha256:4c36b81f9cd4ac9330b6ac93730cdf2f25b4bc89d2e31fa230c073857f82d9c5
+    - --socket
+    - /run/broker/docker.sock
+    - --docker-socket
+    - /var/run/docker.sock
+    - --audit-socket
+    - /run/audit/broker/audit.sock
+    network_mode: none
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    read_only: true
+    volumes:
+    - type: bind
+      source: /var/run/docker.sock
+      target: /var/run/docker.sock
+      read_only: false
+    - type: bind
+      source: /srv/artex/acme-2026-12/config
+      target: /etc/artex
+      read_only: true
+    - type: bind
+      source: /srv/artex/acme-2026-12/run/broker-sock
+      target: /run/broker
+      read_only: false
+    - type: bind
+      source: /srv/artex/acme-2026-12/run/broker
+      target: /run/audit/broker
+      read_only: false
+    depends_on:
+      audit-writer:
+        condition: service_healthy
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -m
+      - broker.service
+      - health
+      - --socket
+      - /run/broker/docker.sock
+      - --audit-socket
+      - /run/audit/broker/audit.sock
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: 'no'
   artex-runner:
     image: sha256:1111111111111111111111111111111111111111111111111111111111111111
     networks:
@@ -238,7 +296,7 @@ services:
     - no-new-privileges:true
     volumes:
     - type: bind
-      source: /var/run/docker.sock
+      source: /srv/artex/acme-2026-12/run/broker-sock/docker.sock
       target: /var/run/docker.sock
       read_only: false
     - type: bind
@@ -251,6 +309,8 @@ services:
       read_only: false
     depends_on:
       gate:
+        condition: service_healthy
+      broker:
         condition: service_healthy
     healthcheck:
       test:

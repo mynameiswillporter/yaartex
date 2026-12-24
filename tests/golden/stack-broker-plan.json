@@ -1,0 +1,23 @@
+{
+  "bind_roots": [
+    "/srv/artex/acme-2026-12/data/tasks",
+    "/srv/artex/acme-2026-12/data/egress-audit"
+  ],
+  "engagement_id": "acme-2026-12",
+  "images": [
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  ],
+  "kvm": false,
+  "manifest_digest": "sha256:4c36b81f9cd4ac9330b6ac93730cdf2f25b4bc89d2e31fa230c073857f82d9c5",
+  "name_prefixes": [
+    "artex-worker-",
+    "artex-egress-",
+    "artex-mcp-"
+  ],
+  "net_exact": [
+    "artex-acme-2026-12-egress"
+  ],
+  "net_prefix": "artex-acme-2026-12-task-",
+  "version": 1
+}

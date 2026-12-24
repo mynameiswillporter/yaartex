@@ -1,0 +1,15 @@
+{
+  "Name": "artex-demo-task-t1",
+  "CheckDuplicate": true,
+  "Driver": "bridge",
+  "Internal": true,
+  "Labels": {
+    "artex.managed_by": "artex-runner",
+    "artex.task": "t1"
+  },
+  "Options": {
+    "com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+    "com.docker.network.bridge.gateway_mode_ipv6": "isolated",
+    "com.docker.network.bridge.inhibit_ipv4": "true"
+  }
+}

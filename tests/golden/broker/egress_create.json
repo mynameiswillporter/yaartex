@@ -1,0 +1,31 @@
+{
+  "Image": "sha256:359f485c41d54ab8b4275653d91950c9b52645c644b0d4382c1c3165d160871b",
+  "User": "10001:10001",
+  "Env": [
+    "ARTEX_TASK_ID=t1",
+    "ARTEX_SCOPE_DOMAINS=app.acme.test",
+    "ARTEX_SCOPE_CIDRS=203.0.113.0/24",
+    "ARTEX_DENY_RULES=[]",
+    "ARTEX_PROXY_PORT=3128",
+    "ARTEX_SOCKS_PORT=1080",
+    "ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+    "ARTEX_NEVER_CIDRS=10.201.7.0/24,10.202.9.0/24",
+    "ARTEX_ADB_ALLOW_ENDPOINTS="
+  ],
+  "Labels": {
+    "artex.task": "t1",
+    "artex.component": "egress-proxy",
+    "artex.managed_by": "artex-runner"
+  },
+  "HostConfig": {
+    "ReadonlyRootfs": true,
+    "CapDrop": ["ALL"],
+    "SecurityOpt": ["no-new-privileges:true"],
+    "PidsLimit": 128,
+    "Memory": 268435456,
+    "NanoCpus": 500000000,
+    "NetworkMode": "artex-demo-task-t1",
+    "Binds": ["/srv/eng/data/egress-audit/t1:/audit:rw"],
+    "Dns": ["10.201.7.2"]
+  }
+}

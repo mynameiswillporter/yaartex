@@ -1,0 +1,9 @@
+{
+  "AttachStdout": true,
+  "AttachStderr": true,
+  "Tty": false,
+  "User": "10001:10001",
+  "WorkingDir": "/workspace",
+  "Env": ["LANG=C.UTF-8"],
+  "Cmd": ["/usr/local/bin/artex-exec-wrap", "--", "ls"]
+}

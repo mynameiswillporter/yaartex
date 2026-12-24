@@ -48,9 +48,10 @@ class RequestHead:
     body_length: int | None
     chunked: bool
     override_methods: tuple[str, ...]
+    upgrade: bool = False
 
 
-def parse_head(raw: bytes) -> RequestHead:
+def parse_head(raw: bytes, *, allow_upgrade: bool = False) -> RequestHead:
     if not raw.endswith(b"\r\n\r\n"):
         raise Malformed("head not terminated by CRLFCRLF")
     if raw.count(b"\n") != raw.count(b"\r\n") or raw.count(b"\r") != raw.count(b"\r\n"):
@@ -75,7 +76,8 @@ def parse_head(raw: bytes) -> RequestHead:
     named: dict[str, list[str]] = {}
     for name, value in headers:
         named.setdefault(name.lower(), []).append(value)
-    if "upgrade" in named:
+    upgrade = "upgrade" in named
+    if upgrade and not allow_upgrade:
         raise Malformed("Upgrade is refused")
     hosts = named.get("host", [])
     if len(hosts) != 1 or not hosts[0]:
@@ -90,7 +92,7 @@ def parse_head(raw: bytes) -> RequestHead:
         for part in v.split(",")
         if part.strip()
     )
-    return RequestHead(method, path, host, host_port, tuple(headers), length, chunked, overrides)
+    return RequestHead(method, path, host, host_port, tuple(headers), length, chunked, overrides, upgrade)
 
 
 def _query_overrides(target: str) -> list[str]:
@@ -175,7 +177,7 @@ async def read_head(reader: asyncio.StreamReader) -> bytes:
 def serialize_head(head: RequestHead) -> bytes:
     out = [f"{head.method} {forward_target(head.path)} HTTP/1.1".encode("ascii")]
     out += [f"{n}: {v}".encode("latin-1") for n, v in head.headers if n.lower() not in _STRIPPED]
-    out.append(b"Connection: close")
+    out.append(b"Connection: Upgrade" if head.upgrade else b"Connection: close")
     return b"\r\n".join(out) + b"\r\n\r\n"
 
 
@@ -224,9 +226,14 @@ async def _copy(src: asyncio.StreamReader, dst: asyncio.StreamWriter, count: int
         await dst.drain()
 
 
-async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
-    """Raw copy until EOF. The upstream was told Connection: close, so its EOF ends the response."""
-    while chunk := await asyncio.wait_for(src.read(65536), IDLE_S):
+async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, idle_s: float | None = IDLE_S) -> None:
+    """Raw copy until EOF. The upstream was told Connection: close, so its EOF ends the response. idle_s None lifts the
+    idle timeout for a hijacked stream that may sit quiet between frames with no framing to say the exchange is over."""
+    while True:
+        read = src.read(65536)
+        chunk = await (read if idle_s is None else asyncio.wait_for(read, idle_s))
+        if not chunk:
+            break
         dst.write(chunk)
         await dst.drain()
 

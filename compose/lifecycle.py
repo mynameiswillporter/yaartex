@@ -28,8 +28,8 @@ from scope.plan import PinTable
 from stream.events import read_events
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-GATE_SOURCES = ("scope", "audit", "proxy", "stream")
-SERVICES_UP = ["gate", "audit-writer", "postgres", "artex-runner"]
+GATE_SOURCES = ("scope", "audit", "proxy", "stream", "broker")
+SERVICES_UP = ["gate", "audit-writer", "postgres", "broker", "artex-runner"]
 
 
 class ProvisionError(Exception):
@@ -120,7 +120,8 @@ def provision(
             f"a fresh instance per manifest: `artex teardown {m.engagement_id}` first."
         )
     topo = topology_for(m.engagement_id)
-    for d in (layout.root, layout.config, layout.run / "proxy", layout.run / "adapter", layout.run / "supervisor", layout.audit,
+    for d in (layout.root, layout.config, layout.run / "proxy", layout.run / "adapter", layout.run / "supervisor",
+              layout.run / "broker", layout.run / "broker-sock", layout.audit,
               layout.bundles, layout.tasks, layout.egress_audit):
         d.mkdir(parents=True, exist_ok=True)
     layout.root.chmod(0o700)
@@ -159,7 +160,7 @@ def provision(
     )
     changed = _write_spec(layout, spec)
     write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())
-    for sub in ("proxy", "adapter", "supervisor"):
+    for sub in ("proxy", "adapter", "supervisor", "broker", "broker-sock"):
         (layout.run / sub).chmod(0o755)
     eng = Engagement(m.engagement_id, layout, m.digest, spec.spec_hash)
 

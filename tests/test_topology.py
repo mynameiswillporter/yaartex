@@ -87,10 +87,17 @@ class RenderedWiring(unittest.TestCase):
         self.assertEqual(self.services["artex"]["environment"]["ARTEX_SANDBOX"], "required")
         self.assertEqual(self.services["artex-runner"]["environment"]["ARTEX_LANDLOCK"], "required")
 
-    def test_only_the_runner_holds_the_engine_socket(self):
-        for name, svc in self.services.items():
-            socks = [v for v in svc.get("volumes", []) if isinstance(v, dict) and "docker.sock" in v["target"]]
-            self.assertEqual(bool(socks), name == "artex-runner", name)
+    def test_only_the_broker_holds_the_real_engine_socket_and_the_runner_holds_the_filtered_one(self):
+        real = "/host/real-engine.sock"
+        services = yaml.safe_load(fixed_spec(docker_sock=Path(real)).compose_yaml)["services"]
+        for name, svc in services.items():
+            holds_real = any(isinstance(v, dict) and v["source"] == real for v in svc.get("volumes", []))
+            self.assertEqual(holds_real, name == "broker", name)
+        runner_socks = [v for v in services["artex-runner"]["volumes"]
+                        if isinstance(v, dict) and "docker.sock" in v["target"]]
+        self.assertEqual(len(runner_socks), 1)
+        self.assertNotEqual(runner_socks[0]["source"], real)
+        self.assertTrue(runner_socks[0]["source"].endswith("/run/broker-sock/docker.sock"))
 
     def test_the_runner_keeps_one_capability_and_has_no_way_out_but_the_engine(self):
         runner = self.services["artex-runner"]
@@ -113,7 +120,8 @@ class RenderedWiring(unittest.TestCase):
         self.assertEqual(gate["networks"]["egress"]["ipv4_address"], str(TOPO.egress_gate))
 
     def test_the_gate_and_the_runner_start_in_that_order_before_any_task_proxy_can_exist(self):
-        self.assertEqual(self.services["artex-runner"]["depends_on"], {"gate": {"condition": "service_healthy"}})
+        self.assertEqual(self.services["artex-runner"]["depends_on"],
+                         {"gate": {"condition": "service_healthy"}, "broker": {"condition": "service_healthy"}})
         self.assertIn("artex-runner", self.services["artex"]["depends_on"])
 
     def test_the_gate_is_told_the_subnet_it_routes_the_address_it_holds_and_where_to_listen(self):
