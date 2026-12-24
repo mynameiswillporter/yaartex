@@ -143,6 +143,58 @@ print(json.dumps(out))
 """
 
 
+TASK_PROXY = """
+import json, socket
+TARGET = ("203.0.113.10", 8080)
+def http(method, path, host="app.acme.test:8080"):
+    s = socket.create_connection(TARGET, timeout=5)
+    s.sendall(f"{method} {path} HTTP/1.1\\r\\nHost: {host}\\r\\n\\r\\n".encode())
+    data = b""
+    try:
+        while chunk := s.recv(4096):
+            data += chunk
+    except OSError:
+        pass
+    return data.split(b"\\r\\n", 1)[0].decode() + " | " + data.rsplit(b"\\r\\n\\r\\n", 1)[-1].decode()
+def tcp(addr, payload=b"hi"):
+    try:
+        s = socket.create_connection(addr, timeout=3)
+        s.sendall(payload)
+        return s.recv(64).decode()
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
+def dns(name, server):
+    q = b"\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00" + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\\x00\\x00\\x01\\x00\\x01"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.sendto(q, (server, 53)); r = s.recv(512)
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
+    return f"rcode={r[3] & 15} answer={'.'.join(map(str, r[-4:])) if r[7] else '-'}"
+def udp(addr):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+    try:
+        s.sendto(b"over udp", addr); return s.recv(100).decode()
+    except OSError as exc:
+        return f"error:{type(exc).__name__}"
+import sys
+router, gate = sys.argv[1], sys.argv[2]
+print(json.dumps({
+    "allowed": http("GET", "/api/ok"),
+    "path_deny": http("GET", "/admin/x"),
+    "method_deny": http("DELETE", "/api/users/9"),
+    "blocked_address": tcp(("198.51.100.7", 8080)),
+    "ungoverned_port_on_an_allowed_address": tcp(("203.0.113.10", 9090)),
+    "dns_pinned_via_the_router_address": dns("app.acme.test", router),
+    "dns_unpinned_via_a_foreign_resolver": dns("evil.test", "1.1.1.1"),
+    "udp_to_a_governed_address": udp(("203.0.113.10", 443)),
+    "the_gate_console_port": tcp((gate, 8081)),
+    "the_gate_proxy_port": tcp((gate, 15001), b"GET / HTTP/1.1\\r\\nHost: app.acme.test:8080\\r\\n\\r\\n"),
+    "the_runner_address": tcp((sys.argv[3], 8789)),
+}))
+"""
+
+
 def sh(*cmd: str, **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=True, capture_output=True, text=True, **kw)
 
@@ -170,8 +222,9 @@ def inside(work: Path) -> int:
     import asyncio
     from audit.client import EventClient
     from audit.protocol import grants
-    from ipaddress import IPv4Network
     from compose.spec import render_nft
+    from compose.topology import topology_for
+    from proxy import router
     from scope.compile import compile_plan
     from stream.events import read_events
     from tests.support import PINS, concrete_manifest
@@ -200,14 +253,32 @@ def inside(work: Path) -> int:
         for net in ("203.0.113.0/24", "198.51.100.0/24", "default"):
             sh("ip", "route", "add", net, "via", "10.9.0.2")
 
+        topo = topology_for("netns-smoke")
+        task_ip = topo.egress.network_address + 7
+        task_holder = subprocess.Popen(["unshare", "-n", "sleep", "600"])
+        procs.append(task_holder)
+        time.sleep(0.3)
+        task_ns = ["nsenter", "-t", str(task_holder.pid), "-n"]
+        sh("ip", "link", "add", "e0", "type", "veth", "peer", "name", "e1")
+        sh("ip", "link", "set", "e1", "netns", str(task_holder.pid))
+        sh("ip", "addr", "add", f"{topo.egress_gate}/24", "dev", "e0")
+        sh("ip", "link", "set", "e0", "up")
+        sh(*task_ns, "sh", "-c",
+           f"ip link set lo up; ip addr add {task_ip}/24 dev e1; ip link set e1 up; ip route add default via {topo.router}")
+        claimed = router.claim(topo.router, topo.egress)
+        check("the router address is claimed on the interface found by its subnet", claimed == "e0", claimed)
+        router.claim(topo.router, topo.egress)
+        held = sh("ip", "-4", "-o", "addr", "show", "dev", "e0").stdout
+        check("claiming again leaves one copy of the address", held.count(f"{topo.router}/24") == 1, held)
+
         (work / "target.py").write_text(TARGET)
         (work / "client.py").write_text(CLIENT)
         procs.append(subprocess.Popen([*target_ns, sys.executable, str(work / "target.py"), str(work / "hits.log")]))
 
         manifest = concrete_manifest(scope__app__0__host="app.acme.test:8080")
-        plan = compile_plan(manifest, PINS, reserved=[IPv4Network("10.200.0.0/24")])
+        plan = compile_plan(manifest, PINS, reserved=topo.reserved)
         (work / "plan.json").write_text(plan.to_json())
-        (work / "rules.nft").write_text(render_nft(plan, 8081, "10.200.0.1"))
+        (work / "rules.nft").write_text(render_nft(plan, 8081, topo))
         run_dir = work / "run"
         env = {**os.environ}
         writer = subprocess.Popen([sys.executable, "-m", "audit.writer", "--engagement", "acme-2026-12", "--manifest-digest",
@@ -224,7 +295,8 @@ def inside(work: Path) -> int:
         sh("nft", "-f", str(work / "rules.nft"))
         worker = subprocess.Popen(
             worker_command(PROXY_UID, sys.executable, "-m", "proxy.gate", "worker", "--plan", str(work / "plan.json"),
-                           "--digest", plan.manifest_digest, "--socket", str(socks["proxy"])),
+                           "--digest", plan.manifest_digest, "--socket", str(socks["proxy"]),
+                           "--egress-addr", str(topo.egress_gate)),
             env=env)
         procs.append(worker)
         import socket
@@ -235,6 +307,15 @@ def inside(work: Path) -> int:
                     break
             time.sleep(0.1)
         time.sleep(0.5)
+
+        (work / "task_proxy.py").write_text(TASK_PROXY)
+        task_run = subprocess.run(
+            [*task_ns, sys.executable, str(work / "task_proxy.py"), str(topo.router), str(topo.egress_gate), str(topo.runner)],
+            capture_output=True, text=True, timeout=120)
+        if task_run.returncode != 0:
+            print(task_run.stderr)
+            return 1
+        from_task = json.loads(task_run.stdout)
 
         client = subprocess.run(
             ["setpriv", f"--reuid={CLIENT_UID}", f"--regid={CLIENT_UID}", "--clear-groups", sys.executable, str(work / "client.py")],
@@ -270,9 +351,24 @@ def inside(work: Path) -> int:
         check("that process is redirected to the proxy, so path_deny and method_deny still apply",
               as_forger.stdout.strip().split("|")[2:] == ["HTTP/1.1 403 Forbidden", "HTTP/1.1 403 Forbidden"], as_forger.stdout + as_forger.stderr)
 
+        print("      -- from a task proxy on the egress network --")
+        for key, value in from_task.items():
+            print(f"      {key:36} {value}")
+        check("a task proxy's allowed request is relayed by the scope proxy", from_task["allowed"].endswith("200 OK | target:/api/ok"), from_task["allowed"])
+        for key in ("path_deny", "method_deny"):
+            check(f"a task proxy's {key} is refused with 403", from_task[key].startswith("HTTP/1.1 403"), from_task[key])
+        check("a task proxy cannot reach a non-allowlisted address", from_task["blocked_address"].startswith("error:"), from_task["blocked_address"])
+        check("a task proxy's TCP to an ungoverned port is spliced by the scope proxy, not routed",
+              from_task["ungoverned_port_on_an_allowed_address"] == "direct:hi", from_task["ungoverned_port_on_an_allowed_address"])
+        check("DNS sent to the router address is answered from the pins", from_task["dns_pinned_via_the_router_address"] == "rcode=0 answer=203.0.113.10", from_task["dns_pinned_via_the_router_address"])
+        check("DNS to a foreign resolver is answered by the pinned resolver too", from_task["dns_unpinned_via_a_foreign_resolver"].startswith("rcode=3"), from_task["dns_unpinned_via_a_foreign_resolver"])
+        check("a task proxy's UDP is dropped", from_task["udp_to_a_governed_address"].startswith("error:"), from_task["udp_to_a_governed_address"])
+        for key in ("the_gate_console_port", "the_gate_proxy_port", "the_runner_address"):
+            check(f"{key} is not reachable from a task proxy", "target" not in from_task[key] and not from_task[key].startswith(("direct", "HTTP/1.1 200")), from_task[key])
+
         hits = [json.loads(line) for line in (work / "hits.log").read_text().splitlines()]
-        check("only the allowed request reached the target", [h["path"] for h in hits] == ["/api/ok"], hits)
-        check("the target saw the proxy, not the client", all(h["peer"] == "10.9.0.1" for h in hits))
+        check("only the allowed requests reached the target", sorted(h["path"] for h in hits) == ["/api/ok", "/api/ok"], hits)
+        check("the target saw the gate, never the client or the task proxy", all(h["peer"] == "10.9.0.1" for h in hits))
 
         asyncio.run(EventClient(socks["supervisor"]).close_run("smoke"))
         events = read_events(work / "stream.jsonl")
@@ -280,10 +376,23 @@ def inside(work: Path) -> int:
         seqs = [e["seq"] for e in events]
         check("the audit stream has a gapless seq", seqs == list(range(1, len(seqs) + 1)), seqs)
         rules = [(d["verdict"], d["rule"]) for d in decisions if d["layer"] == "app"]
+        local_rules = [(d["verdict"], d["rule"]) for d in decisions if d["layer"] == "app" and d["source"] == "local"]
         check("every proxied request has a logged decision with its manifest rule",
-              rules == [("allow", "/scope/app/0"), ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/path_deny/0"),
+              local_rules == [("allow", "/scope/app/0"), ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/path_deny/0"),
                         ("block", "/scope/app/0/method_deny/0"), ("block", "builtin:host_not_governed"),
                         ("block", "/scope/app/0/path_deny/0"), ("block", "/scope/app/0/method_deny/0")], rules)
+        by_source = {src: [(d["layer"], d["verdict"], d["rule"]) for d in decisions if d["source"] == src] for src in ("local", str(task_ip))}
+        check("every decision names its source: the task proxy's address or local, and no other",
+              {d["source"] for d in decisions} == {"local", str(task_ip)}, sorted({d["source"] for d in decisions}))
+        task_app = [r for r in by_source[str(task_ip)] if r[0] == "app"]
+        check("the task proxy's request decisions carry its address and the same manifest rules",
+              task_app == [("app", "allow", "/scope/app/0"), ("app", "block", "/scope/app/0/path_deny/0"),
+                           ("app", "block", "/scope/app/0/method_deny/0")], task_app)
+        check("the task proxy's refused flows and its DNS are attributed to it",
+              ("network", "block", "builtin:default_drop") in by_source[str(task_ip)]
+              and ("network", "block", "builtin:never_list") in by_source[str(task_ip)]
+              and ("network", "block", "builtin:dns_unpinned") in by_source[str(task_ip)]
+              and ("network", "allow", "/scope/network/allow/1") in by_source[str(task_ip)], by_source[str(task_ip)])
         flow_rules = sorted(d["rule"] for d in decisions if d["layer"] == "network")
         check("DNS decisions are logged", "builtin:dns_unpinned" in flow_rules and "/scope/network/allow/1" in flow_rules, flow_rules)
         check("a direct hit on the proxy port is refused and logged, not relayed", "builtin:never_list" in flow_rules, flow_rules)

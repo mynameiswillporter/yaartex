@@ -1,6 +1,6 @@
 FROM python:3.14-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nftables ulogd2 ulogd2-json ca-certificates \
+ && apt-get install -y --no-install-recommends nftables ulogd2 ulogd2-json iproute2 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt/artex
 COPY scope scope

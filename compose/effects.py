@@ -66,6 +66,27 @@ class Docker:
                 raise DockerError(f"{path} in {ref} is not a regular file")
             return data.read()
 
+    def runner_made(self, egress_net: str, task_net_prefix: str) -> tuple[list[str], list[str]]:
+        """The runner makes them outside compose, so compose cannot remove them."""
+        nets = self._docker("network", "ls", "--format", "{{.Name}}", check=False).stdout.decode().split()
+        mine = [n for n in nets if n.startswith(task_net_prefix)]
+        containers: dict[str, None] = {}
+        for net in [egress_net, *mine]:
+            out = self._docker("ps", "-aq", "--filter", f"network={net}", check=False).stdout.decode().split()
+            containers.update(dict.fromkeys(out))
+        return list(containers), mine
+
+    def remove_runner_made(self, egress_net: str, task_net_prefix: str) -> None:
+        containers, nets = self.runner_made(egress_net, task_net_prefix)
+        if containers:
+            self._docker("rm", "-f", *containers, check=False)
+        for net in nets:
+            self._docker("network", "rm", net, check=False)
+
+    def force_remove(self, path: Path, image: str) -> None:
+        """A task's workspace, chowned by the runner to its worker."""
+        self._docker("run", "--rm", "--network", "none", "-v", f"{path.parent}:/parent", "--entrypoint", "rm", image, "-rf", f"/parent/{path.name}")
+
     def up(self, compose_file: Path, services: list[str]) -> None:
         self._compose(compose_file, "up", "-d", *services)
 
@@ -93,6 +114,45 @@ class Docker:
                 continue
             return ServiceStatus(row.get("State", "unknown"), row.get("Health") or "none")
         return ServiceStatus("missing", "none")
+
+
+class HostFence:
+    """Rootless Docker keeps its iptables in the daemon's own network namespace, so the rule goes in through nsenter; a
+    rootful daemon's are the host's."""
+
+    def __init__(self, runner=subprocess.run, enter: tuple[str, ...] = ()) -> None:
+        self._run = runner
+        self._enter = enter
+
+    @classmethod
+    def for_daemon(cls, rootless: bool, runtime_dir: Path | None = None, runner=subprocess.run) -> "HostFence":
+        if not rootless:
+            return cls(runner)
+        pid = ((runtime_dir or Path(os.environ["XDG_RUNTIME_DIR"])) / "dockerd-rootless" / "child_pid").read_text().strip()
+        return cls(runner, ("nsenter", "-t", pid, "-U", "-n", "--preserve-credentials"))
+
+    def _apply(self, binary: str, flag: str, rule: tuple[str, ...], check: bool = True) -> subprocess.CompletedProcess:
+        chain, *rest = rule
+        proc = self._run([*self._enter, binary, flag, chain, *rest], capture_output=True)
+        if check and proc.returncode != 0:
+            raise DockerError(f"{binary} {flag} {chain} failed: {proc.stderr.decode(errors='replace').strip()}")
+        return proc
+
+    def _holds(self, binary: str, rule: tuple[str, ...]) -> bool:
+        return self._apply(binary, "-C", rule, check=False).returncode == 0
+
+    def holds(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> bool:
+        return all(self._holds(binary, rule) for binary, rule in rules)
+
+    def ensure(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+        for binary, rule in rules:
+            if not self._holds(binary, rule):
+                self._apply(binary, "-I", rule)
+
+    def remove(self, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
+        for binary, rule in rules:
+            while self._holds(binary, rule):
+                self._apply(binary, "-D", rule)
 
 
 class Resolver:

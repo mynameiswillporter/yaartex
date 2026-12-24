@@ -12,6 +12,8 @@ from compose.image import ImageProfile
 APP_ROLE = "artex_app"
 ADMIN_ROLE = "artex_admin"
 ADMIN_SECRET = "db_admin_password"
+RUNNER_SECRET = "runner_token"
+RUNNER_ENV = "ARTEX_RUNNER_TOKEN"
 
 
 class SecretMissing(Exception):
@@ -36,7 +38,7 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
     for stale in directory.glob(".*.tmp"):
         stale.unlink()
     values: dict[str, str] = {}
-    for name in (ADMIN_SECRET, *profile.generated_secrets):
+    for name in (ADMIN_SECRET, RUNNER_SECRET, *profile.generated_secrets):
         path = directory / name
         if not path.exists():
             write_atomic(path, _secrets.token_hex(24), 0o600)
@@ -56,7 +58,11 @@ def ensure(directory: Path, profile: ImageProfile, supplied: Mapping[str, str]) 
 def write_env_files(directory: Path, profile: ImageProfile, values: Mapping[str, str]) -> None:
     """ARTEX is given the app role's password only. The superuser's lives in postgres.env and nowhere ARTEX can read."""
     visible = {k: v for k, v in values.items() if k != ADMIN_SECRET}
-    artex = {k: v.format_map({**visible, "db_user": APP_ROLE}) for k, v in profile.secret_env.items()}
+    artex = {
+        **{k: v.format_map({**visible, "db_user": APP_ROLE}) for k, v in profile.secret_env.items()},
+        RUNNER_ENV: values[RUNNER_SECRET],
+    }
+    runner = {RUNNER_ENV: values[RUNNER_SECRET]}
     postgres = {
         "POSTGRES_USER": ADMIN_ROLE,
         "POSTGRES_DB": "artex",
@@ -64,7 +70,7 @@ def write_env_files(directory: Path, profile: ImageProfile, values: Mapping[str,
         "ARTEX_APP_ROLE": APP_ROLE,
         "ARTEX_APP_PASSWORD": values[profile.postgres_app_password_secret],
     }
-    for name, env in (("artex.env", artex), ("postgres.env", postgres)):
+    for name, env in (("artex.env", artex), ("postgres.env", postgres), ("runner.env", runner)):
         if any("\n" in v for v in env.values()):
             raise ValueError("an env-file value contains a newline")
         write_atomic(directory / name, "".join(f"{k}={v}\n" for k, v in env.items()), 0o600)

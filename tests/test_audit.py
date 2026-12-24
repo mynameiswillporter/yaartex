@@ -16,7 +16,7 @@ from tests.support import ROOT  # noqa: E402
 
 DIGEST = "sha256:" + "11" * 32
 IMAGE = "sha256:" + "22" * 32
-DECISION = {"destination": "app.acme.test:443 GET /x", "target": "target", "layer": "app", "verdict": "allow", "rule": "/scope/app/0"}
+DECISION = {"destination": "app.acme.test:443 GET /x", "target": "target", "layer": "app", "verdict": "allow", "rule": "/scope/app/0", "source": "local"}
 
 
 def decision() -> EventDraft:

@@ -21,12 +21,15 @@ from compose.effects import ServiceStatus  # noqa: E402
 from compose.image import ProfileMissing  # noqa: E402
 from compose.lifecycle import HostConfig, ProvisionError  # noqa: E402
 from compose.spec import PROXY_UID, Layout, RenderError, build_stack_spec, render_deny_all, render_nft  # noqa: E402
+from compose.topology import topology_for  # noqa: E402
 from scope.model import PROXY_MARK, Hostname  # noqa: E402
 from stream.events import read_events  # noqa: E402
 from tests.support import GOLDEN, IMAGE, LLM_URL, PINS, ROOT, concrete_manifest, example_plan, make_profile  # noqa: E402
 
 FIXED_LAYOUT = Layout(Path("/srv/artex/acme-2026-12"))
 PLAIN_ENV = {"llm_url": LLM_URL, "engagement_id": "acme-2026-12"}
+TOPO = topology_for("acme-2026-12")
+RUNNER, WORKER, PROXY = ("sha256:" + c * 64 for c in "123")
 BUNDLES = {"/etc/ssl/certs/ca-certificates.crt": "0123456789abcdef.pem"}
 
 
@@ -55,11 +58,11 @@ class RenderedFiles(unittest.TestCase):
         self.assertNotEqual(fixed_spec().spec_hash, fixed_spec(console_bind="0.0.0.0").spec_hash)
 
     def test_every_nft_log_prefix_names_a_manifest_line_or_builtin(self):
-        text = render_nft(example_plan(), 8081, "10.200.1.1")
+        text = render_nft(example_plan(), 8081, TOPO)
         prefixes = {line.split('prefix "')[1].split('"')[0] for line in text.splitlines() if "prefix" in line}
         self.assertIn("S:block:builtin:default_drop", prefixes)
         for p in prefixes:
-            self.assertRegex(p, r"^S:(allow|block):(/(scope|plumbing)/|builtin:)")
+            self.assertRegex(p, r"^[SF]:(allow|block):(/(scope|plumbing)/|builtin:)")
 
     def test_the_proxy_uid_must_differ_from_arteX_uid(self):
         with self.assertRaisesRegex(RenderError, "exempt"):
@@ -107,7 +110,7 @@ class RenderedFiles(unittest.TestCase):
         from compose.image import ProfileInvalid, parse_profile
         raw = {"digests": [IMAGE], "uid": 10001, "trust_bundles": ["/b"], "console_port": 8081,
                "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_app_password_secret": "db_password",
-               "env": {"ARTEX_SANDBOX": "off"}}
+               "runner_image": RUNNER, "worker_image": WORKER, "egress_proxy_image": PROXY, "env": {"ARTEX_SANDBOX": "off"}}
         with self.assertRaises(ProfileInvalid):
             parse_profile(raw)
         parse_profile({**raw, "env": {"ARTEX_LLM_URL": "{llm_url}"}})
@@ -151,7 +154,7 @@ class RenderedFiles(unittest.TestCase):
         osint = {**concrete_raw()["scope"]["osint_sources"], "k" * 60: ["extra.example"]}
         pins = {**PINS, Hostname("extra.example"): frozenset({IP("198.51.100.50")})}
         with self.assertRaisesRegex(RenderError, "too long"):
-            render_nft(compile_plan(parse(concrete_raw(scope__osint_sources=osint)), pins), 8081, "10.200.1.1")
+            render_nft(compile_plan(parse(concrete_raw(scope__osint_sources=osint)), pins), 8081, TOPO)
 
     def test_artex_has_no_capabilities_and_joins_the_gate_namespace(self):
         import yaml
@@ -161,7 +164,7 @@ class RenderedFiles(unittest.TestCase):
         self.assertNotIn("cap_add", artex)
         self.assertEqual(doc["services"]["audit-writer"]["network_mode"], "none")
         for volume in doc["services"]["artex"]["volumes"]:
-            self.assertTrue(volume["read_only"])
+            self.assertEqual(volume["read_only"], not volume["target"].startswith("/app/data"))
         self.assertNotIn("proxy", " ".join(v["source"] for v in artex["volumes"]))
 
     def test_the_audit_sockets_are_not_mounted_into_artex(self):
@@ -175,7 +178,7 @@ class RenderedFiles(unittest.TestCase):
 
 class NftNeverListAndUdp(unittest.TestCase):
     def setUp(self):
-        self.lines = [l.strip() for l in render_nft(example_plan(), 8081, "10.200.1.1").splitlines()]
+        self.lines = [l.strip() for l in render_nft(example_plan(), 8081, TOPO).splitlines()]
 
     def at(self, fragment: str) -> int:
         return next(i for i, l in enumerate(self.lines) if fragment in l)
@@ -197,7 +200,7 @@ class NftNeverListAndUdp(unittest.TestCase):
 
     def test_the_never_set_holds_the_list_and_the_gateway(self):
         elements = next(l for l in self.lines if l.startswith("elements") and "169.254.0.0/16" in l)
-        for net in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "10.200.1.1"):
+        for net in ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", str(TOPO.wan_gateway)):
             self.assertIn(net, elements)
 
     def test_marked_proxy_flows_cannot_open_new_loopback_connections_but_replies_pass(self):
@@ -208,10 +211,10 @@ class NftNeverListAndUdp(unittest.TestCase):
         from scope.compile import compile_plan
         bare = compile_plan(concrete_manifest(), PINS, never=())
         with self.assertRaisesRegex(RenderError, "never-list"):
-            render_nft(bare, 8081, "10.200.1.1")
+            render_nft(bare, 8081, TOPO)
         plan = example_plan()
         with self.assertRaisesRegex(RenderError, "overlaps"):
-            render_nft(plan, 8081, "203.0.113.1")
+            render_nft(plan, 8081, replace(TOPO, wan_gateway=IP("203.0.113.1")))
 
 
 def userns_nft(*scripts: str):
@@ -230,14 +233,16 @@ def userns_nft(*scripts: str):
 
 class NftLoadsInAKernel(unittest.TestCase):
     def test_rendered_ruleset_loads_and_deny_all_replaces_it_atomically(self):
-        out = userns_nft(render_nft(example_plan(), 8081, "10.200.1.1"), render_deny_all())
+        out = userns_nft(render_nft(example_plan(), 8081, TOPO), render_deny_all())
         if out is None:
             self.skipTest("rootless network namespaces are not available here")
         self.assertEqual(out.returncode, 0, out.stderr)
         first, second = out.stdout.split("table inet artex {")[1:3]
         self.assertIn("redirect to :15001", first)
         self.assertIn("S:allow:/scope/network/allow/0", first)
-        self.assertEqual(first.count("policy drop"), 2)
+        self.assertEqual(first.count("policy drop"), 3)
+        self.assertEqual(second.count("policy drop"), 3)
+        self.assertIn("redirect to :5353", first)
         self.assertNotIn("redirect", second)
         self.assertNotIn("accept\n\t\tip daddr", second)
 
@@ -269,6 +274,8 @@ class FakeDocker:
     def stop(self, f, service): self.calls.append(("stop", service))
     def kill(self, f, service, sig): self.calls.append(("kill", service, sig))
     def down(self, f): self.calls.append(("down",))
+    def remove_runner_made(self, egress_net, prefix): self.calls.append(("reap", egress_net, prefix))
+    def force_remove(self, path, image): self.calls.append(("force_remove", path.name, image))
 
     def status(self, f, service):
         if service == "artex":
@@ -280,6 +287,12 @@ class FakeDocker:
 
     def names(self):
         return [c[0] for c in self.calls]
+
+
+class FakeFence:
+    def __init__(self): self.rules, self.calls = set(), []
+    def ensure(self, rules): self.calls.append(("ensure", rules)); self.rules.update(rules)
+    def remove(self, rules): self.calls.append(("remove", rules)); self.rules.difference_update(rules)
 
 
 class ImageCopy(unittest.TestCase):
@@ -339,16 +352,17 @@ class ProvisionCase(unittest.TestCase):
                "ca_env": ["SSL_CERT_FILE"], "env": {"ARTEX_LLM_URL": "{llm_url}"},
                "secret_env": {"DATABASE_URL": "postgres://{db_user}:{db_password}@127.0.0.1:5432/artex", "ARTEX_LLM_API_KEY": "{llm_api_key}"},
                "generated_secrets": ["db_password"], "supplied_secrets": ["llm_api_key"], "console_port": 8081,
-               "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_app_password_secret": "db_password"}
+               "postgres_image": "postgres@sha256:" + "cd" * 32, "postgres_app_password_secret": "db_password",
+               "runner_image": RUNNER, "worker_image": WORKER, "egress_proxy_image": PROXY}
         (profiles / "test.yaml").write_text(yaml.safe_dump(raw))
         self.host = HostConfig(home=self.home, profile_dirs=(profiles,))
-        self.docker, self.resolver = FakeDocker(), FakeResolver()
+        self.docker, self.resolver, self.fence = FakeDocker(), FakeResolver(), FakeFence()
         self.docker.images[IMAGE] = "sha256:artex"
         self.manifest = write_manifest(self.dir)
 
     def provision(self, manifest=None, **kw):
         return lifecycle.provision(manifest or self.manifest, self.host, kw.pop("secrets", SUPPLIED), self.docker,
-                                   self.resolver, now=lambda: NOW, wait_s=0, sleep=lambda s: None, **kw)
+                                   self.fence, self.resolver, now=lambda: NOW, wait_s=0, sleep=lambda s: None, **kw)
 
 
 class Provisioning(ProvisionCase):
@@ -362,13 +376,15 @@ class Provisioning(ProvisionCase):
         self.assertEqual(oct((root / "secrets/artex.env").stat().st_mode)[-3:], "600")
         self.assertEqual(oct((root / "ca/ca.key").stat().st_mode)[-3:], "600")
         self.assertIn("sk-test-key", (root / "secrets/artex.env").read_text())
-        self.assertEqual(self.docker.names().count("up"), 1)
+        self.assertEqual([c for c in self.docker.calls if c[0] == "up"],
+                         [("up", ("gate",)), ("up", tuple(lifecycle.SERVICES_UP))])
+        self.assertEqual(self.fence.rules, set(TOPO.fence_rules))
 
         before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"}
         second = self.provision(secrets={})
         self.assertFalse(second.changed)
         self.assertEqual(second.engagement.spec_hash, first.engagement.spec_hash)
-        self.assertEqual(self.docker.names().count("up"), 1)
+        self.assertEqual(self.docker.names().count("up"), 2)
         self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and p.name != "ca.srl"})
 
     def test_the_audit_writer_runs_as_the_operator_uid_except_under_a_rootless_daemon_where_that_uid_is_root(self):
@@ -381,10 +397,8 @@ class Provisioning(ProvisionCase):
                 self.assertEqual(compose["services"]["audit-writer"]["user"], want)
 
     def test_a_resolver_answer_on_the_never_list_or_the_egress_subnet_stops_provisioning_before_anything_starts(self):
-        from compose.spec import egress_subnet
         from scope.plan import PlanError
-        gateway = egress_subnet("acme-2026-12")[1]
-        for bad in ("169.254.169.254", "127.0.0.1", gateway):
+        for bad in ("169.254.169.254", "127.0.0.1", str(TOPO.wan_gateway), str(TOPO.router), str(TOPO.runner)):
             with self.subTest(bad):
                 self.resolver.answers[Hostname("app.acme.test")] = frozenset({IP(bad)})
                 with self.assertRaisesRegex(PlanError, "no scope may reach"):
@@ -453,8 +467,8 @@ class Provisioning(ProvisionCase):
             self.provision()
         eng = lifecycle.Engagement.open(self.host, "acme-2026-12")
         with self.assertRaisesRegex(ProvisionError, "not provisioned"):
-            lifecycle.run(eng, self.docker, sleep=lambda s: None)
-        lifecycle.teardown(eng, self.docker, self.dir / "ev")
+            lifecycle.run(eng, self.docker, self.fence, sleep=lambda s: None)
+        lifecycle.teardown(eng, self.docker, self.fence, self.dir / "ev")
         self.assertFalse((self.home / "acme-2026-12").exists())
 
     def test_secret_and_env_files_end_0600_even_after_a_stale_wider_temp_file(self):
@@ -481,7 +495,7 @@ class Provisioning(ProvisionCase):
         with self.assertRaisesRegex(ProvisionError, "plumbing.artex_image"):
             self.provision(write_manifest(self.dir, "x.yaml", plumbing__artex_image="sha256:..."))
         with self.assertRaisesRegex(ProvisionError, "time box ended"):
-            lifecycle.provision(self.manifest, self.host, SUPPLIED, self.docker, self.resolver,
+            lifecycle.provision(self.manifest, self.host, SUPPLIED, self.docker, self.fence, self.resolver,
                                 now=lambda: NOW + timedelta(days=30))
         self.assertEqual(self.docker.names(), [])
 
@@ -589,7 +603,7 @@ class RunAndTeardown(ProvisionCase):
         self.docker.calls.clear()
 
     def run_it(self, **kw):
-        return lifecycle.run(self.eng, self.docker, now=Clock(NOW).now, sleep=lambda s: None, **kw)
+        return lifecycle.run(self.eng, self.docker, self.fence, now=Clock(NOW).now, sleep=lambda s: None, **kw)
 
     def test_run_opens_supervises_and_closes_the_run_when_artex_exits(self):
         report = self.run_it()
@@ -602,7 +616,7 @@ class RunAndTeardown(ProvisionCase):
 
     def test_a_wall_clock_deadline_halts_the_gate_first_then_stops_artex(self):
         self.docker.artex_running_polls = 10_000
-        report = lifecycle.run(self.eng, self.docker, now=Clock(NOW, timedelta(hours=3)).now, sleep=lambda s: None)
+        report = lifecycle.run(self.eng, self.docker, self.fence, now=Clock(NOW, timedelta(hours=3)).now, sleep=lambda s: None)
         self.assertEqual(report.quiescence_reason, "deadline")
         self.assertEqual(self.docker.calls[1:], [("kill", "gate", "SIGUSR1"), ("stop", "artex")])
 
@@ -642,36 +656,37 @@ class RunAndTeardown(ProvisionCase):
 
     def test_teardown_refuses_without_an_evidence_dir_and_removes_nothing(self):
         with self.assertRaisesRegex(ProvisionError, "only copy"):
-            lifecycle.teardown(self.eng, self.docker, None)
+            lifecycle.teardown(self.eng, self.docker, self.fence, None)
         self.assertTrue(self.eng.layout.root.exists())
         self.assertEqual(self.docker.calls, [])
 
     def test_teardown_keeps_verified_evidence_removes_everything_else_and_can_rerun(self):
         self.run_it()
         evidence = self.dir / "evidence"
-        kept = lifecycle.teardown(self.eng, self.docker, evidence)
+        kept = lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
         self.assertEqual(sorted(p.name for p in kept), ["provision.json", "stream.jsonl"])
         self.assertEqual(len(read_events(evidence / "acme-2026-12/stream.jsonl")), 2)
         self.assertFalse(self.eng.layout.root.exists())
-        self.assertEqual(self.docker.names(), ["start", "down"])
-        lifecycle.teardown(self.eng, self.docker, evidence)
+        self.assertEqual(self.docker.names(), ["start", "reap", "down", "force_remove"])
+        self.assertEqual(self.fence.rules, set())
+        lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
 
     def open_a_run(self):
         asyncio.run(lifecycle.EventClient(self.eng.layout.supervisor_socket).open_run(self.eng.manifest_digest, IMAGE))
 
     def test_teardown_closes_an_open_run_before_the_stack_goes_down(self):
         self.open_a_run()
-        lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+        lifecycle.teardown(self.eng, self.docker, self.fence, self.dir / "ev")
         events = read_events(self.dir / "ev/acme-2026-12/stream.jsonl")
         self.assertEqual([e["type"] for e in events], ["run.start", "run.end"])
         self.assertEqual(events[-1]["quiescence_reason"], "torn_down")
-        self.assertEqual(self.docker.names(), ["down"])
+        self.assertEqual(self.docker.names(), ["reap", "down", "force_remove"])
 
     def test_teardown_with_an_open_run_it_cannot_close_refuses_and_removes_nothing(self):
         self.open_a_run()
         self.writer.close()
         with self.assertRaisesRegex(ProvisionError, "no run.end"):
-            lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+            lifecycle.teardown(self.eng, self.docker, self.fence, self.dir / "ev")
         self.assertTrue(self.eng.layout.root.exists())
         self.assertEqual(self.docker.calls, [])
         self.assertFalse((self.dir / "ev").exists())
@@ -679,7 +694,7 @@ class RunAndTeardown(ProvisionCase):
     def test_an_accepted_unclosed_run_is_written_beside_the_evidence(self):
         self.open_a_run()
         self.writer.close()
-        lifecycle.teardown(self.eng, self.docker, self.dir / "ev", accept_unclosed=True)
+        lifecycle.teardown(self.eng, self.docker, self.fence, self.dir / "ev", accept_unclosed=True)
         run_id = read_events(self.dir / "ev/acme-2026-12/stream.jsonl")[0]["run_id"]
         self.assertEqual((self.dir / "ev/acme-2026-12/unclosed-runs.txt").read_text(), run_id + "\n")
         self.assertFalse(self.eng.layout.root.exists())
@@ -695,20 +710,20 @@ class RunAndTeardown(ProvisionCase):
                 fh.write(stream.read_text().splitlines()[-1] + "\n")
 
         self.docker.down = down_then_flush
-        lifecycle.teardown(self.eng, self.docker, self.dir / "ev")
+        lifecycle.teardown(self.eng, self.docker, self.fence, self.dir / "ev")
         self.assertEqual(len((self.dir / "ev/acme-2026-12/stream.jsonl").read_text().splitlines()), 3)
 
     def test_a_second_engagement_with_the_same_id_never_overwrites_the_first_evidence(self):
         self.run_it()
         evidence = self.dir / "evidence"
         first = self.eng.layout.stream.read_text()
-        lifecycle.teardown(self.eng, self.docker, evidence)
+        lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
 
         self.setUp()
         self.run_it()
         second = self.eng.layout.stream.read_text()
         self.assertNotEqual(first, second)
-        kept = lifecycle.teardown(self.eng, self.docker, evidence)
+        kept = lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
 
         self.assertEqual((evidence / "acme-2026-12/stream.jsonl").read_text(), first)
         self.assertEqual(kept[0].read_text(), second)
@@ -723,10 +738,10 @@ class RunAndTeardown(ProvisionCase):
         locked.chmod(0o500)
         try:
             with self.assertRaises(ProvisionError):
-                lifecycle.teardown(self.eng, self.docker, evidence)
+                lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
         finally:
             locked.chmod(0o700)
-        lifecycle.teardown(self.eng, self.docker, evidence)
+        lifecycle.teardown(self.eng, self.docker, self.fence, evidence)
         self.assertEqual([p.name for p in evidence.iterdir()], ["acme-2026-12"])
         self.assertFalse(self.eng.layout.root.exists())
 
@@ -737,7 +752,7 @@ class RunAndTeardown(ProvisionCase):
         locked.chmod(0o500)
         try:
             with self.assertRaisesRegex(ProvisionError, "not fully removed.*secrets"):
-                lifecycle.teardown(self.eng, self.docker, self.dir / "evidence")
+                lifecycle.teardown(self.eng, self.docker, self.fence, self.dir / "evidence")
             self.assertTrue((locked / "db_password").exists())
         finally:
             locked.chmod(0o700)

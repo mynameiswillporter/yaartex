@@ -10,14 +10,17 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Callable, Mapping
 
+import yaml
+
 from audit.client import AuditUnavailable, EventClient
 from compose import image as image_mod, pki, secrets as secrets_mod
-from compose.effects import Docker, Resolver, write_atomic
-from compose.spec import Layout, StackSpec, build_stack_spec, egress_subnet
+from compose.effects import Docker, HostFence, Resolver, write_atomic
+from compose.spec import Layout, StackSpec, build_stack_spec
+from compose.topology import Topology, topology_for
 from manifest.load import Manifest, load
 from scope.compile import compile_plan, denied_hosts, required_hosts, unscoped_target_space
 from scope.model import Hostname, parse_digest
@@ -26,7 +29,7 @@ from stream.events import read_events
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GATE_SOURCES = ("scope", "audit", "proxy", "stream")
-SERVICES_UP = ["gate", "audit-writer", "postgres"]
+SERVICES_UP = ["gate", "audit-writer", "postgres", "artex-runner"]
 
 
 class ProvisionError(Exception):
@@ -40,12 +43,18 @@ class HostConfig:
     console_bind: str = "127.0.0.1"
     upstream_ca: Path | None = None
     profile_dirs: tuple[Path, ...] = ()
+    docker_sock: Path = Path("/var/run/docker.sock")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ, **overrides) -> "HostConfig":
         home = Path(overrides.pop("home", None) or env.get("ARTEX_HOME") or Path.home() / ".artex")
         extra = tuple(Path(p) for p in env.get("ARTEX_PROFILES", "").split(":") if p)
-        return cls(home=home, profile_dirs=(*extra, home / "profiles", image_mod.PROFILE_DIR), **overrides)
+        docker_host = env.get("DOCKER_HOST", "")
+        sock = docker_host.removeprefix("unix://") if docker_host.startswith("unix://") else None
+        return cls(
+            home=home, profile_dirs=(*extra, home / "profiles", image_mod.PROFILE_DIR),
+            **({"docker_sock": Path(sock)} if sock else {}), **overrides,
+        )
 
 
 @dataclass(frozen=True)
@@ -94,6 +103,7 @@ def provision(
     host: HostConfig,
     supplied_secrets: Mapping[str, str],
     docker: Docker,
+    fence: HostFence,
     resolver: Resolver | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     wait_s: float = 120.0,
@@ -109,7 +119,9 @@ def provision(
             f"engagement {m.engagement_id} is provisioned from manifest {prior['manifest_digest']}, got {m.digest}\n"
             f"a fresh instance per manifest: `artex teardown {m.engagement_id}` first."
         )
-    for d in (layout.root, layout.config, layout.run / "proxy", layout.run / "adapter", layout.run / "supervisor", layout.audit, layout.bundles):
+    topo = topology_for(m.engagement_id)
+    for d in (layout.root, layout.config, layout.run / "proxy", layout.run / "adapter", layout.run / "supervisor", layout.audit,
+              layout.bundles, layout.tasks, layout.egress_audit):
         d.mkdir(parents=True, exist_ok=True)
     layout.root.chmod(0o700)
 
@@ -124,7 +136,7 @@ def provision(
 
     _bind_manifest(layout, m.digest, prior)
     pins = _ensure_pins(layout, m, resolver or Resolver())
-    plan = compile_plan(m, pins, reserved=[IPv4Network(egress_subnet(m.engagement_id)[0])])
+    plan = compile_plan(m, pins, reserved=topo.reserved)
     values = secrets_mod.ensure(layout.secrets, profile, supplied_secrets)
     plain_env = {"llm_url": m.llm_url, "engagement_id": m.engagement_id}
     secrets_mod.write_env_files(layout.secrets, profile, {**values, **plain_env})
@@ -143,7 +155,7 @@ def provision(
     spec = build_stack_spec(
         plan, m.engagement_id, profile, layout, artex_image=ref, gate_image=ensure_gate_image(docker),
         bundle_sources=bundle_sources, console_bind=host.console_bind, upstream_ca=host.upstream_ca,
-        uid=uid, gid=gid, plain_env=plain_env,
+        uid=uid, gid=gid, plain_env=plain_env, docker_sock=host.docker_sock,
     )
     changed = _write_spec(layout, spec)
     write_atomic(layout.root / "manifest.yaml", manifest_path.read_text())
@@ -158,8 +170,11 @@ def provision(
          f"method scoped",) if wide else ()
     )
     if prior and prior["spec_hash"] == spec.spec_hash and _services_healthy(docker, eng):
+        fence.ensure(topo.fence_rules)
         return ProvisionResult(eng, False, notes)
 
+    docker.up(eng.compose_file, ["gate"])
+    fence.ensure(topo.fence_rules)
     docker.up(eng.compose_file, SERVICES_UP)
     docker.create(eng.compose_file, "artex")
     _wait_healthy(docker, eng, wait_s, sleep)
@@ -220,14 +235,14 @@ def _write_spec(layout: Layout, spec: StackSpec) -> bool:
 
 
 def _services_healthy(docker: Docker, eng: Engagement) -> bool:
-    return all(docker.status(eng.compose_file, s).health == "healthy" for s in ("gate", "audit-writer", "postgres"))
+    return all(docker.status(eng.compose_file, s).health == "healthy" for s in SERVICES_UP)
 
 
 def _wait_healthy(docker: Docker, eng: Engagement, wait_s: float, sleep: Callable[[float], None]) -> None:
     waited = 0.0
     while not _services_healthy(docker, eng):
         if waited >= wait_s:
-            raise ProvisionError("the gate, the audit writer or Postgres did not become healthy; the ruleset is unverified")
+            raise ProvisionError("the gate, the audit writer, Postgres or the runner did not become healthy; the ruleset is unverified")
         sleep(2)
         waited += 2
 
@@ -264,6 +279,7 @@ def stop(eng: Engagement, docker: Docker) -> None:
 def run(
     eng: Engagement,
     docker: Docker,
+    fence: HostFence,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sleep: Callable[[float], None] = time.sleep,
     poll_s: float = 2.0,
@@ -277,7 +293,8 @@ def run(
     if m.digest != eng.manifest_digest:
         raise ProvisionError("the stored manifest does not match the provisioned digest")
     if not _services_healthy(docker, eng):
-        raise ProvisionError("the gate, the audit writer or Postgres is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
+        raise ProvisionError("the gate, the audit writer, Postgres or the runner is not healthy; refusing to start ARTEX. `artex provision` brings the stack back up.")
+    fence.ensure(topology_for(eng.id).fence_rules)
     deadline = min(m.time_box[1], now() + timedelta(hours=m.wall_clock_h))
     client = EventClient(layout.supervisor_socket)
     try:
@@ -326,7 +343,9 @@ def status(eng: Engagement, docker: Docker) -> StatusReport:
     return StatusReport(state.get("phase", "unknown"), services)
 
 
-def teardown(eng: Engagement, docker: Docker, evidence_dir: Path | None, accept_unclosed: bool = False) -> list[Path]:
+def teardown(
+    eng: Engagement, docker: Docker, fence: HostFence, evidence_dir: Path | None, accept_unclosed: bool = False,
+) -> list[Path]:
     """Remove the stack and every local secret. The audit file is the only copy until off-host shipping exists, so it is
     copied and re-hashed after the stack is down, when the writer has flushed its last event; without a destination,
     teardown refuses. An open run is closed first (`torn_down`). One that cannot be closed refuses the teardown unless the
@@ -342,8 +361,13 @@ def teardown(eng: Engagement, docker: Docker, evidence_dir: Path | None, accept_
             f"run(s) {', '.join(unclosed)} have no run.end and the audit writer cannot close them; nothing was removed.\n"
             "Bring the stack up with `artex provision` and rerun, or pass --accept-unclosed to keep the gap on record."
         )
+    topo = topology_for(eng.id)
+    docker.remove_runner_made(topo.egress_name, topo.task_net_prefix)
     if eng.compose_file.exists():
+        gate_image = yaml.safe_load(eng.compose_file.read_text())["services"]["gate"]["image"]
         docker.down(eng.compose_file)
+        docker.force_remove(eng.layout.data, gate_image)
+    fence.remove(topo.fence_rules)
     kept = _copy_evidence(eng, evidence_dir, unclosed)
     _remove_tree(eng.layout.root)
     return kept

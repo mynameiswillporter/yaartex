@@ -10,6 +10,8 @@ The ARTEX image is a pinned, self-built fork that was audited for backdoors befo
 - Linux with nftables in the kernel (the gate loads its ruleset inside its own network namespace).
 - The pinned ARTEX image, present locally or pullable by digest (`--image-repo`). The manifest's `plumbing.artex_image` must be a full `sha256:<64 hex>`. A locally built image resolves by its image ID with no `--image-repo`.
 - An `ImageProfile` for that digest in `$ARTEX_HOME/profiles/` (start from `compose/profiles/template.yaml.example`). A build with no profile does not provision. `compose/profiles/audited-1a42d61.yaml` is the profile for the audited build.
+- The profile also names the audited build's runner, worker and egress-proxy images, which run per task.
+- A host firewall hook for the egress bridge: `iptables` with root, or a rootless daemon reachable by `nsenter`.
 - `openssl`, Python 3.11+, PyYAML.
 
 State lives under `$ARTEX_HOME` (default `~/.artex`), one 0700 directory per engagement.
@@ -34,7 +36,7 @@ Exit codes: 0 ok or allow, 1 refused or block, 2 error.
 
 ```
 ./run.sh                 # manifest, oracle fixtures, scope explain, every unit and component test
-smoke/all.sh             # on the Docker host: bring-up, forced egress, CA trust, the started ARTEX container, kill switch
+smoke/all.sh             # on the Docker host: bring-up, forced egress, egress network, host fence, CA trust, the started ARTEX container, a task's egress, kill switch
 ```
 
 `smoke/lab/lab.sh` stands up a throwaway target for those gates, an internal Docker network of RFC 5737 addresses with its own CA and three servers, so nothing outside the host is touched:

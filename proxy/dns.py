@@ -9,7 +9,7 @@ import struct
 
 from audit.client import AuditUnavailable
 from proxy.decisions import DecisionLog
-from scope.model import Hostname, Verdict, parse_hostname
+from scope.model import Hostname, LOCAL, Source, Verdict, parse_hostname, parse_source
 from scope.plan import ScopePlan
 
 TYPE_A = 1
@@ -64,9 +64,18 @@ async def answer(plan: ScopePlan, log: DecisionLog, packet: bytes) -> bytes | No
     return _reply(qid, flags, question, RCODE_OK, records)
 
 
+def _source(addr, attribute_peer: bool) -> Source | None:
+    if not attribute_peer:
+        return LOCAL
+    try:
+        return parse_source(addr[0])
+    except (TypeError, IndexError, ValueError):
+        return None
+
+
 class _Udp(asyncio.DatagramProtocol):
-    def __init__(self, plan: ScopePlan, log: DecisionLog) -> None:
-        self.plan, self.log = plan, log
+    def __init__(self, plan: ScopePlan, log: DecisionLog, attribute_peer: bool) -> None:
+        self.plan, self.log, self.attribute_peer = plan, log, attribute_peer
         self.transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport) -> None:
@@ -76,19 +85,27 @@ class _Udp(asyncio.DatagramProtocol):
         asyncio.ensure_future(self._answer(data, addr))
 
     async def _answer(self, data: bytes, addr) -> None:
-        response = await answer(self.plan, self.log, data)
+        source = _source(addr, self.attribute_peer)
+        if source is None:
+            return
+        response = await answer(self.plan, self.log.for_source(source), data)
         if response is not None and self.transport is not None:
             self.transport.sendto(response, addr)
 
 
-async def serve(plan: ScopePlan, log: DecisionLog, host: str, port: int) -> tuple[asyncio.DatagramTransport, asyncio.AbstractServer]:
+async def serve(
+    plan: ScopePlan, log: DecisionLog, host: str, port: int, *, attribute_peer: bool = False,
+) -> tuple[asyncio.DatagramTransport, asyncio.AbstractServer]:
     loop = asyncio.get_running_loop()
-    udp, _ = await loop.create_datagram_endpoint(lambda: _Udp(plan, log), local_addr=(host, port))
+    udp, _ = await loop.create_datagram_endpoint(lambda: _Udp(plan, log, attribute_peer), local_addr=(host, port))
 
     async def tcp(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            source = _source(writer.get_extra_info("peername"), attribute_peer)
+            if source is None:
+                return
             (length,) = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 5))
-            response = await answer(plan, log, await asyncio.wait_for(reader.readexactly(length), 5))
+            response = await answer(plan, log.for_source(source), await asyncio.wait_for(reader.readexactly(length), 5))
             if response is not None:
                 writer.write(struct.pack("!H", len(response)) + response)
                 await writer.drain()

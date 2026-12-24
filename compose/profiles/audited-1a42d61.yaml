@@ -14,3 +14,7 @@ supplied_secrets: []
 console_port: 8787
 postgres_image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325   # postgres:17-alpine
 postgres_app_password_secret: db_password
+# The sandbox images, built from the same 1a42d61 tree as the panel with `docker build -f Dockerfile.<name>` (image IDs of this host's builds).
+runner_image: sha256:94ccb1f079601563710beb376b30abfed7e2bc0d2266640363ab39c2e18e782c           # Dockerfile.runner
+worker_image: sha256:e26a9e3002cdfdd818193d499bf69b587cd6582ded328d5946537ec88c38db10           # Dockerfile.worker
+egress_proxy_image: sha256:359f485c41d54ab8b4275653d91950c9b52645c644b0d4382c1c3165d160871b     # Dockerfile.egress-proxy
