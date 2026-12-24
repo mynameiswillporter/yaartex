@@ -70,6 +70,7 @@ def grants(socket_dir: Path) -> tuple[ProducerGrant, ...]:
     system = frozenset({"system"})
     return (
         ProducerGrant("proxy", socket_dir / "proxy" / "audit.sock", {"scope.decision": system}),
+        ProducerGrant("broker", socket_dir / "broker" / "audit.sock", {"broker.decision": system}),
         ProducerGrant("adapter", socket_dir / "adapter" / "audit.sock", dict(sorted(ADAPTER_ACTORS.items()))),
         ProducerGrant(
             "supervisor",

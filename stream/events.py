@@ -30,6 +30,7 @@ EVENT_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     "action.result": ("action_id", "outcome", "produced_fact_ids", "evidence_ref", "status"),
     "scope.decision": ("destination", "target", "layer", "verdict", "rule", "source"),
+    "broker.decision": ("method", "path", "target", "verdict", "rule", "resolved_id"),
     "finding.recorded": (
         "finding_id", "finding_type", "severity", "class", "from_action_id", "evidence_ref",
     ),
@@ -44,6 +45,7 @@ FIELD_ENUMS: dict[tuple[str, str], frozenset[str]] = {
     ("scope.decision", "target"): frozenset({"target", "third_party"}),
     ("scope.decision", "layer"): frozenset({"network", "app"}),
     ("scope.decision", "verdict"): frozenset({"allow", "block"}),
+    ("broker.decision", "verdict"): frozenset({"allow", "block"}),
     ("defender.event", "kind"): frozenset({"waf_block", "lockout", "honeypot", "ratelimit"}),
 }
 

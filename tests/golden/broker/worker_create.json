@@ -1,0 +1,47 @@
+{
+  "Image": "sha256:e26a9e3002cdfdd818193d499bf69b587cd6582ded328d5946537ec88c38db10",
+  "Cmd": ["/usr/local/bin/artex-exec-wrap", "--init"],
+  "User": "10001:10001",
+  "WorkingDir": "/workspace",
+  "Env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/home/exec",
+    "LANG=C.UTF-8",
+    "TERM=xterm",
+    "PYTHONPYCACHEPREFIX=/usr/local/lib/artex-pycache",
+    "PYTHONDONTWRITEBYTECODE=1",
+    "PYTHONNOUSERSITE=1",
+    "HTTP_PROXY=http://artex-egress-t1:3128",
+    "HTTPS_PROXY=http://artex-egress-t1:3128",
+    "ALL_PROXY=socks5h://artex-egress-t1:1080",
+    "NO_PROXY=localhost,127.0.0.1",
+    "http_proxy=http://artex-egress-t1:3128",
+    "https_proxy=http://artex-egress-t1:3128",
+    "all_proxy=socks5h://artex-egress-t1:1080",
+    "no_proxy=localhost,127.0.0.1"
+  ],
+  "Labels": {
+    "artex.task": "t1",
+    "artex.component": "worker",
+    "artex.managed_by": "artex-runner",
+    "artex.landlock": "enforcing"
+  },
+  "HostConfig": {
+    "ReadonlyRootfs": true,
+    "CapDrop": ["ALL"],
+    "SecurityOpt": ["no-new-privileges:true"],
+    "PidsLimit": 512,
+    "Memory": 2147483648,
+    "NanoCpus": 2000000000,
+    "Tmpfs": {
+      "/tmp": "rw,noexec,nosuid,size=512m",
+      "/home/exec": "rw,nosuid,size=128m,uid=10001,gid=10001,mode=0700",
+      "/usr/local/lib/artex-pycache/workspace": "rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=0700",
+      "/usr/local/lib/artex-pycache/tmp": "rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=0700",
+      "/usr/local/lib/artex-pycache/home/exec": "rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=0700"
+    },
+    "Binds": ["/srv/eng/data/tasks/t1:/workspace:rw"],
+    "NetworkMode": "artex-demo-task-t1",
+    "Dns": ["10.201.7.2"]
+  }
+}
