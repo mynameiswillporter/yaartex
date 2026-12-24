@@ -17,7 +17,8 @@ from audit.protocol import Stamped  # noqa: E402
 from broker.contract import Facts, Refuse, check_facts  # noqa: E402
 from broker.policy import ContainerId  # noqa: E402
 from broker.resolve import Resolver  # noqa: E402
-from broker.service import BrokerDeps, BrokerLog, serve_request  # noqa: E402
+from broker import service  # noqa: E402
+from broker.service import BrokerDeps, BrokerLog, assert_stream_buffer_attr, serve_request  # noqa: E402
 from proxy.decisions import CONSECUTIVE_FAILURES_BEFORE_HALT  # noqa: E402
 
 from tests.test_broker import GOLDEN, golden, plan_for  # noqa: E402
@@ -377,6 +378,30 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_exec_inspect_of_an_owned_exec_passes(self):
         out = await _call(self.listen, _req("GET", "/exec/abc/json"))
         self.assertEqual(_status(out), 200)
+
+
+class PipelineGuardBufferAttr(unittest.IsolatedAsyncioTestCase):
+    """S2: the pipelined-bytes guard depends on StreamReader._buffer. It must fail loud, never fail open, if that
+    private attribute is ever renamed."""
+
+    async def test_assert_passes_on_current_runtime(self):
+        self.assertTrue(hasattr(asyncio.StreamReader(), service._BUFFER_ATTR))
+        assert_stream_buffer_attr()  # no raise on the runtime the broker runs on
+
+    async def test_assert_raises_if_buffer_attr_renamed(self):
+        original = service._BUFFER_ATTR
+        service._BUFFER_ATTR = "_buffer_renamed_away"
+        try:
+            with self.assertRaises(RuntimeError):
+                assert_stream_buffer_attr()
+        finally:
+            service._BUFFER_ATTR = original
+
+    async def test_pipelined_fails_loud_when_buffer_absent(self):
+        class NoBuffer:  # a reader-like object with no _buffer: the guard must raise, not report "not pipelined"
+            pass
+        with self.assertRaises(AttributeError):
+            service._pipelined(NoBuffer())
 
 
 class AuditHaltTests(unittest.IsolatedAsyncioTestCase):

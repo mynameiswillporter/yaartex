@@ -35,8 +35,10 @@ class Resolver:
         return await self._owned_container(ref)
 
     async def owned_proxy(self, ref: str) -> ContainerId | Refuse:
-        """A container that is runner-managed AND the task's egress-proxy. Honest connect attaches only the proxy to the
-        shared egress net, so a runner-owned worker (which would gain direct egress) is not a legal connect target."""
+        """A container whose runner-set labels are managed-by=artex-runner AND component=egress-proxy. Honest connect
+        attaches only the proxy to the shared egress net, so requiring these labels raises the bar on the connect path.
+        It is not a hard guarantee: the runner sets component in the create body, so a compromised runner can forge it on
+        a worker. T1's gate redirect, not this check, is what scopes egress off the shared net (see policy.connect_network)."""
         return await self._owned_container(ref, component=COMPONENT_PROXY)
 
     async def _owned_container(self, ref: str, *, component: str | None = None) -> ContainerId | Refuse:

@@ -225,6 +225,12 @@ def check_facts(f: Facts, plan: BrokerPlan) -> Refuse | None:
         return Refuse(RuleId("create.security_opt"), 403, sorted(f.security_opt).__repr__())
     if f.network_mode is None or not plan.network_allowed(f.network_mode):
         return Refuse(RuleId("create.network_mode"), 403, str(f.network_mode))
+    if f.network_mode in plan.net_exact:
+        # F1b: a shared net (the egress net, the capture net when present) is join-only, never a create-time NetworkMode.
+        # Honest ARTEX creates both worker and proxy on the per-task net (sandbox/docker.go netName = TaskNetPrefix+taskID,
+        # docker.go:1880/1765) and joins the shared net afterward via POST /networks/{name}/connect (docker.go:1791). Only a
+        # per-task net is a legal create-time NetworkMode, so refuse a create that places a container directly on a shared net.
+        return Refuse(RuleId("create.network_shared"), 403, str(f.network_mode))
     if f.has_structured_mounts:
         return Refuse(RuleId("create.mounts"), 403, "structured Mounts are refused")
     if f.has_sysctls:

@@ -112,6 +112,17 @@ class ContractViolations(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self._rule(worker_body(NetworkMode=mode)), "create.network_mode")
 
+    def test_shared_net_as_create_network_mode_is_refused_but_per_task_net_passes(self):
+        # F1b: the shared egress net (plan.net_exact) is join-only, never a create-time NetworkMode. Honest ARTEX creates
+        # worker and proxy on a per-task net (net_prefix + task id) and joins the shared net afterward via connect.
+        plan = plan_for()
+        for shared in plan.net_exact:
+            with self.subTest(shared=shared):
+                refuse = check_facts(facts_from_create_body(worker_body(NetworkMode=shared)), plan)
+                self.assertIsNotNone(refuse)
+                self.assertEqual(refuse.rule, "create.network_shared")
+        self.assertIsNone(check_facts(facts_from_create_body(worker_body(NetworkMode="artex-demo-task-t1")), plan))
+
     def test_device_and_group_passthrough_refused_when_kvm_off(self):
         body = worker_body(Devices=[{"PathOnHost": "/dev/kvm", "PathInContainer": "/dev/kvm", "CgroupPermissions": "rw"}])
         facts = facts_from_create_body(body)

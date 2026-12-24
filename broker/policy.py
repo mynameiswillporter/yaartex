@@ -209,9 +209,16 @@ async def create_network(call: Call, deps: Deps) -> Ruling:
 
 async def connect_network(call: Call, deps: Deps) -> Ruling:
     """Attach a container to a network. The network stays plan-membership-gated (honest ARTEX attaches its egress-proxy
-    to the shared, unowned egress net). The CONTAINER is authorized by ownership, not by name-in-plan: it must be the
-    runner's own egress-proxy, so the runner cannot attach its worker (direct egress) or a foreign container (an
-    attacker alias) to the shared net. The body is screened to exactly {"Container": <immutable id>}."""
+    to the shared, unowned egress net). The CONTAINER is authorized by its runner-set managed-by+component labels
+    (resolve.owned_proxy): the broker admits only a container the runner labelled artex.component=egress-proxy.
+
+    This is a bar-raising check, NOT a hard guarantee of egress-net membership. The runner sets component and managed-by
+    in the create body (sandbox/docker.go), so a fully compromised runner can label a worker-in-disguise as the proxy and
+    pass this gate. The broker cannot tell a benign proxy from a worker from the create body alone, so it does not claim
+    to. Egress-net membership is ultimately enforced by T1, not here. The egress net's router is the gate, whose nft
+    redirect scopes every egress TCP off that net through the scope proxy, so even a container the runner wrongly placed
+    on the egress net has its egress scoped and blocked by T1 (proven by smoke/broker-policy.sh probe (o)). The body is
+    screened to exactly {"Container": <immutable id>}, which blocks an EndpointConfig alias on the shared net."""
     name = call.params["name"]
     if not deps.plan.network_allowed(name):
         return _block(call, Refuse(RuleId("network.connect"), 403, name), target=name)

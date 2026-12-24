@@ -38,6 +38,18 @@ from scope.paths import Ambiguous, canonical_segments
 MAX_BODY = 1 << 20
 BODY_TIMEOUT_S = 30.0
 
+# _pipelined reads this private attribute of asyncio.StreamReader to see bytes buffered past a request's framing (S2).
+# It is asserted present at startup so a future asyncio rename fails loud instead of letting the guard read a default.
+_BUFFER_ATTR = "_buffer"
+
+
+def assert_stream_buffer_attr() -> None:
+    """Fail loud if asyncio's StreamReader no longer exposes the private buffer the pipelined-bytes guard reads. A silent
+    rename would make _pipelined see an empty buffer and splice pipelined bytes into a hijack unjudged (S2, fail-open)."""
+    if not hasattr(asyncio.StreamReader(), _BUFFER_ATTR):
+        raise RuntimeError(
+            f"asyncio.StreamReader has no {_BUFFER_ATTR!r}: the broker's pipelined-bytes guard would fail open")
+
 # The query keys ARTEX's runner sends per route (sandbox/docker.go). A key outside its route's set is refused; a route
 # absent here accepts no query at all.
 QUERY_ALLOW: dict[str, frozenset[str]] = {
@@ -130,8 +142,9 @@ async def _rule(
 
 def _pipelined(reader: asyncio.StreamReader) -> bool:
     """Whether the client reader holds bytes beyond the framing already consumed. A hijack splices the client straight to
-    the daemon, so any such bytes must not ride along unjudged."""
-    return bool(getattr(reader, "_buffer", b""))
+    the daemon, so any such bytes must not ride along unjudged. No getattr default: a missing attribute raises rather
+    than reporting an empty buffer, and assert_stream_buffer_attr catches the rename at startup (S2)."""
+    return bool(getattr(reader, _BUFFER_ATTR))
 
 
 def _block(method: str, path: str, rule: RuleId, status: int, detail: str) -> Ruling:
@@ -225,6 +238,7 @@ def supervise(args: argparse.Namespace) -> int:
 
 
 async def _run(args: argparse.Namespace, plan: BrokerPlan, on_gap: Callable[[str], None], listen: Path) -> None:
+    assert_stream_buffer_attr()
     deps = BrokerDeps(
         plan=plan,
         resolver=Resolver(args.docker_socket),

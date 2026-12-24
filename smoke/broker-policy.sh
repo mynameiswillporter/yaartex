@@ -166,4 +166,42 @@ out="$(printf '{"Container":"%s"}' "$gate_full" | probe POST "/networks/$egress_
 check "(m) connecting an unowned (foreign) container to the egress net is refused 403" test "$code" = 403
 check "(m) and audited as owner.foreign" broker_has "$base" verdict=block rule=owner.foreign
 
+# --- F1b: the shared egress net is join-only, never a create-time NetworkMode ---
+base="$(stream_len)"
+out="$(printf '{"Image":"%s","User":"10001:10001","HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"NetworkMode":"%s"}}' "$img" "$egress_net" \
+  | probe POST "/containers/create?name=artex-worker-probe")"; code="${out%%$'\n'*}"
+check "(n) a worker create whose NetworkMode is the shared egress net is refused 403 (F1b)" test "$code" = 403
+check "(n) and audited as a broker block create.network_shared" broker_has "$base" verdict=block rule=create.network_shared
+
+# --- F1 residual: T1, not the broker, is the egress-net membership boundary. ---
+# The broker CANNOT tell a benign egress-proxy from a worker-in-disguise by its runner-set labels, so it will connect a
+# forged-proxy container to the shared egress net. This probe builds that container, forces the forged connect THROUGH the
+# broker (which allows it), and shows T1's gate still scopes and BLOCKS its egress under its own source address.
+TOOL_IMAGE="${TOOL_IMAGE:-nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}"
+router="$(docker network inspect "$egress_net" --format '{{(index .IPAM.Config 0).Gateway}}')"
+disguise="artex-f1-disguise-$$"
+disguise_net="artex-f1-disguise-net-$$"
+docker rm -f "$disguise" >/dev/null 2>&1 || true
+trap 'rm -f "$tmp"; docker rm -f "$disguise" >/dev/null 2>&1 || true; docker network rm "$disguise_net" >/dev/null 2>&1 || true' EXIT
+# A worker-in-disguise, forged with the proxy's managed-by+component labels the broker authorizes on. It starts on an
+# internal net with no route out (as ARTEX's per-task net has none), so its only path to the outside is the egress net.
+docker network create --internal "$disguise_net" >/dev/null
+docker run -d --name "$disguise" --network "$disguise_net" \
+  --label artex.managed_by=artex-runner --label artex.component=egress-proxy \
+  --entrypoint sleep "$TOOL_IMAGE" 300 >/dev/null
+disguise_id="$(docker inspect "$disguise" --format '{{.Id}}')"
+base="$(stream_len)"
+out="$(printf '{"Container":"%s"}' "$disguise_id" | probe POST "/networks/$egress_net/connect")"; code="${out%%$'\n'*}"
+check "(o) the broker CANNOT stop the forged-proxy connect: it allows the worker-in-disguise onto the egress net (200)" \
+  test "$code" = 200
+check "(o) and audits it as an allow (component+managed-by labels are runner-controlled, so T2 cannot gate membership)" \
+  broker_has "$base" verdict=allow rule=network.connect
+disguise_ip="$(docker inspect "$disguise" --format "{{(index .NetworkSettings.Networks \"$egress_net\").IPAddress}}")"
+check "(o) the broker's connect gave the disguise an interface on the shared egress net (its egress now traverses T1)" \
+  test -n "$disguise_ip"
+base="$(stream_len)"
+docker exec "$disguise" curl -s --noproxy '*' -m 6 -o /dev/null "http://$router:8787/" >/dev/null 2>&1 || true
+check "(o) T1 STILL contains it: its off-scope egress is scoped and BLOCKED, logged under its own egress address" \
+  stream_new_has "$base" layer=network verdict=block "source=$disguise_ip" "destination=$router:8787/tcp"
+
 finish
