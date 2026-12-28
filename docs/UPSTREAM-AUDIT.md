@@ -111,7 +111,11 @@ security spec.
    supports Landlock, and refuse the bypass flags.
 3. Approvals. Turbo auto-approval defaults on, the planner and main agent skip user rules,
    and an unmatched tool call is allowed. Do not rely on ARTEX's intercept for scope; the
-   wrapper's boundary is the control. Turbo must be forced off.
+   wrapper's boundary is the control. The wrapper force-sets `ARTEX_TURBO=off`, but the
+   variable is a no-op in the pinned build. A task created on the real image has `turbo = true`,
+   so treat ARTEX's internal auto-approval as on. v1 accepts this, without a fork patch, only
+   because the external boundary is the control: the scope gate (T1) and the Docker-API
+   broker (T2), not ARTEX's approval step.
 4. Evidence integrity. ARTEX's internal audit and evidence are unsigned, unchained, and
    fail open (a tool runs even if its audit write fails), and the agent writes its own
    confidence and source labels. The off-host, single-writer, fail-closed, sequenced journal

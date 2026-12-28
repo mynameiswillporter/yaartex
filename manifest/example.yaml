@@ -19,7 +19,7 @@ scope:
     dns: ["dns.google"]
 
 intensity:
-  noise_ceiling: 120          # requests/min to the target
+  noise_ceiling: 120          # requests/min to the target; advisory, not enforced; 0 declares no ceiling
   coverage_mode: false
   destructive_allowed: false
   exploitation_depth: confirm # confirm | characterize | full
@@ -34,6 +34,7 @@ plumbing:
   llm_endpoint:
     url: https://...
     data_terms: zero_retention
+  # tokens and spend_usd are advisory, not enforced; 0 declares no ceiling
   budgets: { tokens: 5000000, wall_clock_h: 8, spend_usd: 200 }
   audit_sink: s3://.../acme-2026-12/
 

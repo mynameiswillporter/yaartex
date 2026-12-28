@@ -21,7 +21,7 @@ from compose import image as image_mod, pki, secrets as secrets_mod
 from compose.effects import Docker, HostFence, Resolver, write_atomic
 from compose.spec import Layout, StackSpec, build_stack_spec
 from compose.topology import Topology, topology_for
-from manifest.load import Manifest, load
+from manifest.load import Manifest, load, unenforced_limits
 from scope.compile import compile_plan, denied_hosts, required_hosts, unscoped_target_space
 from scope.model import Hostname, parse_digest
 from scope.plan import PinTable
@@ -170,6 +170,9 @@ def provision(
          f"pinned app hosts on their governed ports; the rest is allowed and logged at the network layer, not path or "
          f"method scoped",) if wide else ()
     )
+    if limits := unenforced_limits(m):
+        notes += (f"advisory only, NOT enforced by the containment layer: {', '.join(limits)}. Only "
+                  f"plumbing.budgets.wall_clock_h and the end of engagement.time_box bound a run",)
     if prior and prior["spec_hash"] == spec.spec_hash and _services_healthy(docker, eng):
         fence.ensure(topo.fence_rules)
         return ProvisionResult(eng, False, notes)

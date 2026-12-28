@@ -82,7 +82,7 @@ class RenderedFiles(unittest.TestCase):
         self.assertNotIn("cap_add", self.artex())
         self.assertEqual(self.artex(cap_add=("SETUID", "CHOWN"))["cap_add"], ["CHOWN", "SETUID"])
 
-    def test_the_sandbox_is_required_and_turbo_is_off_whatever_the_profile_says(self):
+    def test_the_sandbox_and_turbo_env_are_pinned_whatever_the_profile_says(self):
         env = self.artex()["environment"]
         self.assertEqual((env["ARTEX_SANDBOX"], env["ARTEX_TURBO"]), ("required", "off"))
         self.assertEqual(self.artex(ca_env=("SSL_CERT_FILE",))["environment"]["ARTEX_SANDBOX"], "required")
@@ -421,13 +421,16 @@ class Provisioning(ProvisionCase):
                 shutil.rmtree(self.home)
 
     def test_provision_warns_when_the_network_allowlist_is_wider_than_the_app_hosts(self):
-        notes = self.provision().notes
+        def network_notes(*path):
+            return [n for n in self.provision(*path).notes if n.startswith("scope.network")]
+
+        notes = network_notes()
         self.assertEqual(len(notes), 1)
         self.assertIn("203.0.113.0/24", notes[0])
         self.assertIn("not path or method scoped", notes[0])
         narrow = write_manifest(self.dir, "narrow.yaml", scope__network__allow=["app.acme.test"])
         shutil.rmtree(self.home)
-        self.assertEqual(self.provision(narrow).notes, ())
+        self.assertEqual(network_notes(narrow), [])
 
     def test_a_deny_hostname_is_resolved_and_dropped_at_its_address(self):
         self.provision()
@@ -451,6 +454,23 @@ class Provisioning(ProvisionCase):
         self.docker.health = "healthy"
         self.assertTrue(self.provision().changed)
         self.assertEqual(json.loads((self.home / "acme-2026-12/state.json").read_text())["phase"], "provisioned")
+
+    def test_provision_warns_that_token_spend_and_noise_limits_are_not_enforced(self):
+        def warnings(name, tokens, spend_usd, noise_ceiling):
+            path = write_manifest(self.dir, f"{name}.yaml", engagement__id=name, plumbing__budgets__tokens=tokens,
+                                  plumbing__budgets__spend_usd=spend_usd, intensity__noise_ceiling=noise_ceiling)
+            notes = lifecycle.provision(path, self.host, SUPPLIED, self.docker, self.fence, self.resolver, now=lambda: NOW).notes
+            return [n for n in notes if "NOT enforced" in n]
+
+        self.assertEqual(warnings("only-wall-clock", 0, 0, 0), [])
+        for name, limits, declared in (
+            ("tokens", (5000, 0, 0), "plumbing.budgets.tokens=5000"),
+            ("spend", (0, 2.5, 0), "plumbing.budgets.spend_usd=2.5"),
+            ("noise", (0, 0, 60), "intensity.noise_ceiling=60"),
+        ):
+            with self.subTest(name):
+                [warning] = warnings(name, *limits)
+                self.assertIn(f"containment layer: {declared}. Only", warning)
 
     def test_provision_does_not_finish_while_only_postgres_is_unhealthy(self):
         original = self.docker.status
