@@ -113,6 +113,14 @@ def parse(raw: object) -> Manifest:
     )
 
 
+def unenforced_limits(m: Manifest) -> tuple[str, ...]:
+    """The declared limits that nothing enforces. 0 declares none."""
+    budgets = m.raw["plumbing"]["budgets"]
+    declared = (("plumbing.budgets.tokens", budgets["tokens"]), ("plumbing.budgets.spend_usd", budgets["spend_usd"]),
+                ("intensity.noise_ceiling", m.noise_ceiling))
+    return tuple(f"{name}={value}" for name, value in declared if value)
+
+
 def _net_entry(text: str) -> NetEntry:
     try:
         return ip_network(text, strict=True)
